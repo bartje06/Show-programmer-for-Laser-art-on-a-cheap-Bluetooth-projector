@@ -38,7 +38,7 @@ from lightelf.calibration import settings_with
 from lightelf.client import LaserClient
 from lightelf.hershey import load_font, render_text_segments
 from lightelf.native import EFFECTS_PER_FAMILY, effect_commands
-from lightelf.program import MAX_SCENES, Scene, addressable, enter_command, scenes_command
+from lightelf.program import GROUP_COUNTS, MAX_SCENES, Scene, addressable, enter_command, scenes_command
 from lightelf.protocol import mode_command, parse_device_state, power_command
 from shows import choreo, icons
 
@@ -58,6 +58,41 @@ COLORS = {"rood": 1, "groen": 2, "blauw": 3, "geel": 4, "cyaan": 5, "paars": 6, 
 FAMILIES = {"lijnen": "line", "animaties": "animation", "kerst": "christmas", "outdoor": "outdoor"}
 FIGURES = {"lijnen": "lines", "cirkels en spiralen": "arcs", "grote stippen": "bright_dots", "stippen": "dots",
            "kerst": "christmas", "animaties 1": "animation_a", "animaties 2": "animation_b"}
+# Wat deze laser bij elk nummer echt laat zien, nagegaan met een webcam. De nummering in de app klopt hiervoor niet.
+FIGURE_NAMES = {group: names.split("|") for group, names in {
+    "lijnen": "streep|schuine streep|korte streep|korte schuine streep|trap|twee strepen|twee streepjes|drie streep"
+        "jes|zes streepjes|acht streepjes|tien streepjes|dertien streepjes|aflopende streepjes|staande streep"
+        "|stippellijn|hekje|open kruis|drie stralen|plus|kruis|vijf stralen|driehoek|vierkant|ruit|achthoek|d"
+        "ikke balk|vier hoeken|ninjaster|molen met vijf wieken|vijfpuntige ster|achtpuntige ster|twaalfpuntig"
+        "e ster|windmolen|ventilator|losse balken|drie blokken|zandloper|vier blokjes|rij blokjes|lange balk|"
+        "trapje|V-trap|blokje|twee blokjes|zigzag|grote zigzag|fijne zigzag|vierkante spiraal",
+    "cirkels en spiralen": "ring|tweede ring|kleine ring|middelgrote ring|halter|drie ringen|vier ringen|zes ringen|ringen in de"
+        " hoeken|ringenboog|klein rondje|vier ringen in een boog|onderbroken ring|drie bogen|vier bogen|twee "
+        "bogen|nog twee bogen|halve cirkel|dubbele boog|spiraal|spiralenhalter|drie spiralen|rij spiralen|spi"
+        "ralenboog|golf|rustige golf|staande golf|drie golven|zaagblad|scherven|acht cirkels|zonnester|hart|b"
+        "loemenmolen|tornado|muzieknoot|open bloem|propeller|bloemblad|twee sikkels|hoge boog|staand streepje"
+        "|stippenring|sterschild|klein bloempje",
+    "grote stippen": "lichtpunt|lichtpunt 2|korte stippenlijn|vier lichtpunten|stippenlijn 1|stippenlijn 2|stippenlijn 3|s"
+        "tippenlijn 4|stippenlijn 5|twee stippenlijnen|stippentrap|stippengolf|fijne stippengolf|losse stippe"
+        "nbalken|stippenvierkant|stippenvijfhoek|stippenveelhoek|open stippenring|twee stippenbogen|stippenbo"
+        "og|kwart stippenboog",
+    "animaties 1": "maan met bolletjes|twee figuurtjes|kruipend dier|flamingo|struisvogel|vogel op tak|adelaar op tak|re"
+        "nnende panter|dier met gewei|drie straaljagers|draak|tuimelaar|kalender|vliegende persoon|springend "
+        "dier|rennende vrouw|zwemmend dier|voorovergebogen man|wandelende cowboy|vleermuis|vogel met veren|ko"
+        "meet|snelle auto|inktvis|kwal|zittende man|bloem|lelie|twee toekans|samoerai|paddenstoel|twee paarde"
+        "n|walvis|zwemmende inktvis|dansgroep|kameel bij de piramides|zwemmende zwanen|grote vogel|drie vleer"
+        "muizen|stralenkrans|beer|man op stoel|poppetje met bloemen|clown|aap|vechter|spinnenweb|rookkringen|"
+        "vonk|hoofd met stralen|draaiende ketting",
+    "animaties 2": "dier met hoorns|pinguin|dansende vrouw|springer|lopend figuurtje|sfinx|regenboogje|danser|gitarist|g"
+        "itarist 2|danser en gitarist|danser 2|danser 3|gitarist 3",
+    "animaties": "|bliksem|adelaar op tak|leeuw met vleugels|vliegtuig|tulp gaat open|dansende man|rennende panter|kam"
+        "eel bij de piramides|vogel met tak|drie vleermuizen|slang|bokser|dolfijn|draaiende wereldbol|flaming"
+        "o|drie straaljagers|drie stralen omhoog|struisvogel|papegaai|dier met gewei|tuimelaar|kalender|vlieg"
+        "ende persoon|man met knots|klappende danser|lopen en draaien|vleermuis|snelle auto|inktvis|kwal|zitt"
+        "ende man|lelie|twee toekans|samoerai|paddenstoel|walvis|zwemmende inktvis|zwemmende zwanen|beer|spri"
+        "ngend figuurtje|aap|spinnenweb|hoofd met stralen|vonk|draaiende ketting|dier met hoorns|lopend figuu"
+        "rtje|regenboogje|danser en gitarist|sfinx",
+}.items()}
 # Beweging die de laser zelf uitvoert: {kanaal: waarde}
 MOTIONS = {"geen": {}, "draaien": {6: 150}, "munt": {8: 190}, "kantelen": {7: 190}, "zoomen": {7: 170, 8: 170},
            "golven": {11: 120}}
@@ -389,10 +424,10 @@ def dutch_steps():
 
     def look(name, seconds):
         return {**feast[name], "seconden": seconds}
-    steps = [text_step("NOG 1 MINUUT", 6), look("pijltjeskring", 12), look("dust devil", 12), text_step("30", 4, "geel"),
+    steps = [text_step("NOG 1 MINUUT", 6), look("sterschild", 12), look("dust devil", 12), text_step("30", 4, "geel"),
              look("achthoektunnel", 12), text_step("BIJNA!", 4, "paars", 180), *digits(),
              text_step("2027", 4, "geel"), look("snelle stralen", 5), text_step("GELUKKIG NIEUWJAAR", 7),
-             look("zonnester", 7), text_step("2027", 7, "groen", motion="munt"), look("draaikolk", 8),
+             look("zonnester", 7), text_step("2027", 7, "groen", motion="munt"), look("vierkante draaikolk", 8),
              text_step("PROOST!", 7, "geel"), look("bloemenmolen", 8), text_step("GELUKKIG NIEUWJAAR", 7, "paars"),
              look("kantelende spiraal", 10), text_step("2027", 10, "cyaan", motion="munt")]
     steps[16]["middernacht"] = True
@@ -429,7 +464,9 @@ def step_label(step):
     if kind == "scroll":
         return f"Scroll: {step['tekst']}"
     if kind in ("effect", "figuur"):
-        return f"{kind.capitalize()}: {step['groep']} {step['nummer']}"
+        names = FIGURE_NAMES.get(step["groep"], ())
+        known = names[step["nummer"]] if step["nummer"] < len(names) else ""
+        return f"Beeld: {known}" if known else f"{kind.capitalize()}: {step['groep']} {step['nummer']}"
     if kind == "reeks":
         return f"Reeks: {step['naam']}"
     return "Donker" if kind == "donker" else f"Beeld: {step.get('naam', 'tekening')}"
@@ -602,36 +639,58 @@ def feast_steps():
 
     def two(name, group, first, second, **channels):
         return moving(name, *[(group, p, 6, {"color": OWN, **channels}) for p in (first, second)])
-    return [moving("dust devil", ("arcs", 41, 8, {"rotate": 220, "hmove": 140, "color": WHITE}),
+    real = [
+        moving("dust devil", ("arcs", 34, 8, {"rotate": 220, "hmove": 140, "color": WHITE}),
+               ("arcs", 34, 6, {"rotate": 250, "hmove": 170, "color": WHITE, "wave": 135})),
+        one("paarse wervelwind", "arcs", 34, color=VIOLET, rotate=235, hmove=150),
+        one("kloppend hart", "arcs", 32, zoom=150), one("draaiend hart", "arcs", 32, vflip=155),
+        one("zonnester", "arcs", 31, rotate=200, flow=170), one("knipperbloem", "arcs", 36, zoom=150, rotate=170),
+        one("propeller", "arcs", 37, rotate=235), one("bloemblad", "arcs", 38, rotate=190, flow=180),
+        one("tuimelbloem", "arcs", 38, hflip=150, vflip=140), one("bloemenmolen", "arcs", 33, rotate=210),
+        one("zaagblad", "arcs", 28, rotate=230), one("scherven", "arcs", 29, rotate=220),
+        one("acht cirkels", "arcs", 30, rotate=205), one("dansende cirkels", "arcs", 8, rotate=200, vflip=150),
+        one("sterschild", "arcs", 43, vflip=160), one("muziekmunt", "arcs", 35, vflip=160),
+        one("bogen", "arcs", 39, hflip=150, flow=160), one("drie spiralen", "arcs", 21, rotate=205),
+        one("stralen", "lines", 20, rotate=200), one("snelle stralen", "lines", 20, rotate=248, flow=200),
+        one("ventilator", "lines", 33, rotate=235), one("windmolen", "lines", 32, rotate=210),
+        one("grote windmolen", "lines", 28, rotate=190, vflip=140), one("ninjaster", "lines", 27, rotate=240),
+        one("ninjaster op reis", "lines", 27, rotate=230, hmove=150, vmove=190),
+        one("twaalfpuntster", "lines", 31, rotate=195, flow=170), one("pentagram", "lines", 29, rotate=200, flow=160),
+        one("tuimelvierkant", "lines", 22, hflip=150, vflip=165), one("draaiend vierkant", "lines", 22, rotate=205, flow=170),
+        one("achthoektunnel", "lines", 24, rotate=180, zoom=150), one("losse balken", "lines", 34, rotate=220),
+        one("zandloper", "lines", 36, rotate=190), one("vier blokjes", "lines", 37, rotate=215, flow=160),
+        one("kruislicht", "lines", 19, rotate=205), one("vierkante draaikolk", "lines", 47, rotate=215),
+        one("tuimelende driehoek", "lines", 21, hflip=150, vflip=165)]
+    return real + [moving("zwaaiende straal", ("arcs", 41, 8, {"rotate": 220, "hmove": 140, "color": WHITE}),
                    ("arcs", 41, 6, {"rotate": 250, "hmove": 170, "color": WHITE, "wave": 135})),
-            one("paarse wervelwind", "arcs", 41, color=VIOLET, rotate=235, hmove=150),
-            one("gekleurde wervelwind", "arcs", 41, color=RED, rotate=200, vmove=145, wave=140),
-            one("draaikolk", "arcs", 32, rotate=215), one("wilde draaikolk", "arcs", 32, rotate=245, wave=140),
+            one("paarse zwaaistraal", "arcs", 41, color=VIOLET, rotate=235, hmove=150),
+            one("rode zwaaistraal", "arcs", 41, color=RED, rotate=200, vmove=145, wave=140),
+            one("tollend hart", "arcs", 32, rotate=215), one("wild golvend hart", "arcs", 32, rotate=245, wave=140),
             one("spiraal", "arcs", 19, rotate=200), one("zwevende spiraal", "arcs", 19, rotate=180, hmove=150, vmove=170),
             one("kantelende spiraal", "arcs", 19, hflip=150, vflip=165),
             one("regenboogring", "arcs", 0, flow=200), one("dansende ring", "arcs", 0, hflip=150, vflip=170, flow=170),
             one("vliegende ring", "arcs", 0, hmove=150, vmove=215, size=90, flow=180),
-            one("wiebelring", "arcs", 37, wave=150, rotate=170), one("zaagblad", "arcs", 33, rotate=230),
-            one("scherven", "arcs", 34, rotate=220), one("scherven op reis", "arcs", 34, rotate=190, hmove=150, size=60),
-            one("zonnester", "arcs", 36, rotate=200, flow=170), one("knipperbloem", "arcs", 44, zoom=150, rotate=170),
-            one("propeller", "arcs", 45, rotate=235), one("bloemblad", "arcs", 46, rotate=190, flow=180),
-            one("tuimelbloem", "arcs", 46, hflip=150, vflip=140), one("bloemenmolen", "arcs", 40, rotate=210),
-            one("acht cirkels", "arcs", 35, rotate=205), one("dansende cirkels", "arcs", 9, rotate=200, vflip=150),
-            one("sterschild", "arcs", 31, vflip=160), one("muziekmunt", "arcs", 42, vflip=160),
-            one("kloppend hart", "arcs", 39, zoom=150), one("draaiend hart", "arcs", 39, vflip=155),
-            one("pijltjeskring", "arcs", 43, rotate=215), one("bogen", "arcs", 47, hflip=150, flow=160),
-            one("stralen", "lines", 39, rotate=200), one("snelle stralen", "lines", 39, rotate=248, flow=200),
-            one("tuimelstralen", "lines", 39, hflip=145, vflip=165),
-            one("vijf stralen", "lines", 25, rotate=215), one("ventilator", "lines", 41, rotate=235),
-            one("windmolen", "lines", 40, rotate=210), one("grote windmolen", "lines", 35, rotate=190, vflip=140),
-            one("ninjaster", "lines", 33, rotate=240), one("ninjaster op reis", "lines", 33, rotate=230, hmove=150, vmove=190),
-            one("twaalfpuntster", "lines", 38, rotate=195, flow=170), one("tuimelvierkant", "lines", 27, hflip=150, vflip=165),
-            one("draaiend vierkant", "lines", 28, rotate=205, flow=170), one("achthoektunnel", "lines", 30, rotate=180, zoom=150),
-            one("losse balken", "lines", 42, rotate=220), one("zandloper", "lines", 45, rotate=190),
-            one("vier blokjes", "lines", 46, rotate=215, flow=160), one("kruislicht", "lines", 23, rotate=205),
-            two("ster en bloem", "arcs", 36, 46, rotate=205), two("molen en ster", "lines", 40, 38, rotate=215),
+            one("golvende propeller", "arcs", 37, wave=150, rotate=170), one("snelle bloemenmolen", "arcs", 33, rotate=230),
+            one("tornado", "arcs", 34, rotate=220), one("tornado op reis", "arcs", 34, rotate=190, hmove=150, size=60),
+            one("tollende bloem", "arcs", 36, rotate=200, flow=170), one("kloppend bloempje", "arcs", 44, zoom=150, rotate=170),
+            one("snel bloempje", "arcs", 45, rotate=235), one("tollend bloempje", "arcs", 46, rotate=190, flow=180),
+            one("tuimelend bloempje", "arcs", 46, hflip=150, vflip=140), one("tollende boog", "arcs", 40, rotate=210),
+            one("tollende muzieknoot", "arcs", 35, rotate=205), one("dansende ringenboog", "arcs", 9, rotate=200, vflip=150),
+            one("draaiende zonnester", "arcs", 31, vflip=160), one("draaiende stippenring", "arcs", 42, vflip=160),
+            one("kloppende sikkels", "arcs", 39, zoom=150), one("draaiende sikkels", "arcs", 39, vflip=155),
+            one("tollend sterschild", "arcs", 43, rotate=215), one("kleurig bloempje", "arcs", 47, hflip=150, flow=160),
+            one("tollende balk", "lines", 39, rotate=200), one("snelle balk", "lines", 39, rotate=248, flow=200),
+            one("tuimelende balk", "lines", 39, hflip=145, vflip=165),
+            one("dikke tollende balk", "lines", 25, rotate=215), one("tollende V-trap", "lines", 41, rotate=235),
+            one("tollend trapje", "lines", 40, rotate=210), one("drie blokken op reis", "lines", 35, rotate=190, vflip=140),
+            one("snelle ventilator", "lines", 33, rotate=240), one("ventilator op reis", "lines", 33, rotate=230, hmove=150, vmove=190),
+            one("tollende rij blokjes", "lines", 38, rotate=195, flow=170), one("tuimelende ninjaster", "lines", 27, hflip=150, vflip=165),
+            one("molen met vijf wieken", "lines", 28, rotate=205, flow=170), one("kloppende puntster", "lines", 30, rotate=180, zoom=150),
+            one("tollend blokje", "lines", 42, rotate=220), one("tollende grote zigzag", "lines", 45, rotate=190),
+            one("tollende zigzag", "lines", 46, rotate=215, flow=160), one("tollende ruit", "lines", 23, rotate=205),
+            two("bloem en bloempje", "arcs", 36, 46, rotate=205), two("trapje en blokjes", "lines", 40, 38, rotate=215),
             two("ring en spiraal", "arcs", 0, 19, rotate=190, hmove=150),
-            one("draaiende kubus", "animation_b", 11), one("zeshoektunnel", "animation_a", 46),
+            one("danser", "animation_b", 11), one("spinnenweb", "animation_a", 46),
             sequence_step("serpent", 14), sequence_step("liquid_sky", 19), sequence_step("stampede", 19),
             sequence_step("flock", 22), sequence_step("night_hunt", 23)]
 
@@ -640,15 +699,15 @@ def disco_moving():
     """Vlakken en golven die bewegen zonder te draaien, voor boven de hoofden."""
     def one(name, group, picture, **channels):
         return moving(name, (group, picture, 25, {"color": OWN, **channels}), up=True)
-    return [one("golvend vlak", "lines", 17, color=GREEN, wave=140), one("golvend vlak snel", "lines", 17, color=BLUE, wave=190),
-            one("rode golf", "lines", 17, color=RED, wave=165), one("stromende kleuren", "lines", 17, flow=190, color=112),
-            one("golf van kleuren", "lines", 0, flow=180, wave=150), one("zwevend vlak", "lines", 17, color=VIOLET, hmove=150),
-            one("slang", "arcs", 26, color=GREEN, hmove=150, wave=140), one("snelle slang", "arcs", 26, hmove=195, wave=170),
-            one("rustige slang", "arcs", 27, hmove=140), one("dansende golf", "arcs", 26, flow=190, wave=155),
+    return [one("golvend vlak", "lines", 14, color=GREEN, wave=140), one("golvend vlak snel", "lines", 14, color=BLUE, wave=190),
+            one("rode golf", "lines", 14, color=RED, wave=165), one("stromende kleuren", "lines", 14, flow=190, color=112),
+            one("golf van kleuren", "lines", 0, flow=180, wave=150), one("zwevend vlak", "lines", 14, color=VIOLET, hmove=150),
+            one("slang", "arcs", 24, color=GREEN, hmove=150, wave=140), one("snelle slang", "arcs", 24, hmove=195, wave=170),
+            one("rustige slang", "arcs", 25, hmove=140), one("dansende golf", "arcs", 24, flow=190, wave=155),
             one("lopende strepen", "lines", 11, hmove=160), one("parelsnoer", "arcs", 7, hmove=150),
-            one("golvende parels", "arcs", 7, wave=150, flow=160), one("rij spiralen", "arcs", 23, hmove=145, flow=170),
-            one("tralies", "lines", 18, hmove=150), one("golvende tralies", "lines", 18, wave=150, flow=170),
-            one("blokjestrein", "lines", 47, hmove=175)]
+            one("golvende parels", "arcs", 7, wave=150, flow=160), one("rij spiralen", "arcs", 22, hmove=145, flow=170),
+            one("tralies", "lines", 15, hmove=150), one("golvende tralies", "lines", 15, wave=150, flow=170),
+            one("blokjestrein", "lines", 38, hmove=175)]
 
 
 # Icoontjes uit de repo (shows/icons.py): naam daar -> (naam hier, hoofdkleur, tweede kleur)
@@ -1134,10 +1193,10 @@ def preset_steps():
         "Sterren verschijnen": story("sterren", *[(1.3, stars[:n]) for n in (1, 3, 5)], (4, stars, {"k5": 110})),
         "Vuurwerkshow": [{**s, "seconden": 4} for s in pick],
         "Feestmix rustig": mix("zwevende spiraal", "draaiend hart", "kantelende spiraal", "tuimelbloem", "bogen"),
-        "Feestmix snel": mix("wilde draaikolk", "ventilator", "ninjaster", "propeller", "zaagblad"),
+        "Feestmix snel": mix("vierkante draaikolk", "ventilator", "ninjaster", "propeller", "zaagblad"),
         "Emoji-parade": [{**emoji[n], "seconden": 1.8} for n in (
             "blij", "huilen van het lachen", "verliefd", "cool", "feestneus", "duim omhoog", "bier", "hart")],
-        "Wervelwinden": mix("dust devil", "paarse wervelwind", "gekleurde wervelwind", "draaikolk"),
+        "Wervelwinden": mix("dust devil", "paarse wervelwind", "vierkante draaikolk", "tornado op reis"),
     }
 
 
@@ -1169,8 +1228,8 @@ def make_pages():
             "Vormen": [icon_step(name, shapes) for name, shapes in SHAPES.items()],
             "Teksten": party, "Oud en nieuw": new_year, "Aftelshow Engels": countdown_steps(),
             "Snelle reeksen": [sequence_step(n, 8) for n in choreo.SEQUENCES if n not in slow],
-            "Lijnfiguren": figures("lijnen", range(52)), "Cirkelfiguren": figures("cirkels en spiralen", range(52)),
-            "Stippen": figures("grote stippen", range(26)) + figures("stippen", range(26)),
+            "Lijnfiguren": figures("lijnen", range(48)), "Cirkelfiguren": figures("cirkels en spiralen", range(45)),
+            "Stippen": figures("grote stippen", range(21)),
             "Bewegende figuren": figures("animaties 1", range(51)) + figures("animaties 2", range(14)),
             "Buiten": [effect_step("outdoor", n) for n in range(1, EFFECTS_PER_FAMILY + 1)]}
 
@@ -1266,7 +1325,7 @@ def beat_steps(audio, bpm, first_beat):
     beat = 60 / bpm
     bar = 4 * beat
     pages, feast = make_pages(), feast_steps()
-    calm = pages["Icoontjes"][:24] + pages["Patronen"] + [figure_step("cirkels en spiralen", n) for n in range(0, 47, 5)]
+    calm = pages["Icoontjes"][:24] + pages["Patronen"] + [figure_step("cirkels en spiralen", n) for n in range(0, 44, 5)]
     moves = [s for s in feast if s["soort"] == "figuren"]
     loud = [s for s in moves if any(v >= 205 for scene in s["beelden"] for v in scene[3].values())]
     middle = [s for s in moves if s not in loud]
@@ -1828,8 +1887,6 @@ EXTRA = ROOT / "lightelf_laser" / "custom_components" / "lightelf_laser"     # p
 # Opgezocht op de laser zelf: nummer -> (naam, plaatje uit de vergelijkbare set van het andere project).
 ANIMATIONS = {1: ("bliksem", 2), 2: ("adelaar op tak", 21), 3: ("leeuw met vleugels", 19), 4: ("vliegtuig", 46),
               5: ("tulp gaat open", 6), 6: ("dansende man", 49), 7: ("rennende panter", None)}
-GROUP_FILES = {"lijnen": "Line", "cirkels en spiralen": "Arc", "grote stippen": "Bright", "stippen": "Dot",
-               "kerst": "Christmas"}
 
 
 def default_names():
@@ -2052,7 +2109,7 @@ class Control:
                 "namen": {**default_names(), **read_json(NAMES, {})}, "reeksen": list(choreo.SEQUENCES),
                 "strobes": sorted(STROBES), "overgang": exit_way["manier"],
                 "taal": "nl" if read_json(LANGUAGE_FILE, {}).get("taal") == "nl" else "en", "sjablonen": list(SHOWS),
-                "bewegingen": list(MOTIONS), "kleuren": list(COLORS), "extra": self.presets,
+                "bewegingen": list(MOTIONS), "kleuren": list(COLORS), "extra": self.presets, "figuurnamen": FIGURE_NAMES,
                 "iconen": self.pages["Icoontjes"],
                 "vormen": [icon_step(n, s) for n, s in SHAPES.items()], "live": self.live,
                 "fotos": sorted(int(p.stem.split("_")[1]) for p in (EXTRA / "native").glob("animation_*.webp"))}
@@ -2178,6 +2235,27 @@ class Control:
         name = f"{key}-{int(time.time())}"
         (PHOTOS / f"{name}.jpg").write_bytes(base64.b64decode(body))
         return {"cam": name}
+
+    def do_onderzoek(self, data):
+        """Toont een ingebouwd figuur stil en iets verkleind, of bewaart de webcamfoto ervan. Zonder keuze: de lijst."""
+        if "groep" not in data:
+            order = ("lines", "arcs", "christmas", "animation_b", "animation_a", "bright_dots")
+            return {"lijst": [[g, n] for g in order for n in range(GROUP_COUNTS[g]) if addressable(g, n)]}
+        group, number = str(data["groep"]), int(data["nummer"])
+        if group not in GROUP_COUNTS or not addressable(group, number):
+            raise ValueError("Dit figuur bestaat niet.")
+        if "foto" in data:
+            head, _, body = str(data["foto"]).partition(",")
+            if head != "data:image/jpeg;base64" or len(body) > 2_000_000:
+                raise ValueError("Deze foto is niet te bewaren.")
+            folder = ROOT / "eigen_onderzoek"
+            folder.mkdir(exist_ok=True)
+            (folder / f"{group}_{number:03d}.jpg").write_bytes(base64.b64decode(body))
+            return {}
+        self.running = None
+        scene = Scene(group, number, 25, {"color": OWN, "size": 40})
+        self.laser.show(f"onderzoek {group} {number}", [scenes_command([scene]), enter_command()])
+        return {}
 
     def do_namen(self, data):
         write_json(NAMES, data["namen"])
@@ -2371,7 +2449,7 @@ class Control:
 
 def make_handler(control, token):
     picture = {"reeks": (re.compile(r"[a-z_]+"), lambda n: ROOT / "docs" / "library" / f"seq-{n}.png"),
-               "figuur": (re.compile(r"(Line|Arc|Bright|Dot|Christmas)_\d{3}"), lambda n: (THUMBS if THUMBS.is_dir() else EXTRA / "builtin") / f"{n}.png"),
+               "figuur": (re.compile(r"W(Line|Arc|Bright|AnimA|AnimB)_\d{3}"), lambda n: (THUMBS if THUMBS.is_dir() else EXTRA / "builtin") / f"{n}.png"),
                "cam": (re.compile(r"[0-9a-f]{32}-\d+"), lambda n: PHOTOS / f"{n}.jpg"),
                "foto": (re.compile(r"\d{1,3}"), lambda n: EXTRA / "native" / f"animation_{int(n):03d}.webp")}
 
@@ -2853,7 +2931,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen op een vaste tijd, of precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Show klaarzetten...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 31 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 33 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -2877,7 +2955,7 @@ Gelukkig nieuwjaar</textarea>
 <div id="tikvak" hidden style="text-align:center"><p class="uitleg">Druk op spatie op het moment dat een regel begint. Backspace: een regel terug.</p><p id="tiknu" style="font-size:30px;margin:26px 0 8px;min-height:1.4em"></p><p id="tikstraks" style="font-size:19px;color:var(--zacht);min-height:1.5em"></p><p id="tiktel"></p><button class="hoofd" id="tikhier" style="font-size:20px;padding:16px 40px">Nu (spatie)</button><div class="rij" style="margin-top:20px;justify-content:center"><button id="tikterug">Regel terug</button><button id="tikklaar">Klaar, bewaar de tijden</button><button id="tikstop">Annuleren</button></div></div></dialog>
 <dialog id="camdialoog" style="width:760px"><h2 style="margin-top:0">Foto's bij de knoppen</h2><p class="uitleg">Richt de webcam op de muur, niet in de laser: de straal kan de camera beschadigen. Maak de kamer donker en laat laptop en laser stil staan. Sleep een kader om het beeld op de muur.</p>
 <div style="position:relative;margin:12px 0"><video id="cambeeld" autoplay muted playsinline style="width:100%;background:#000;border-radius:9px;display:block"></video><canvas id="camkader" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none"></canvas></div>
-<div class="rij"><select id="camkeus" aria-label="Camera"></select><label class="vink"><input type="checkbox" id="camalles"> Ook knoppen die al een foto hebben</label><span class="vul"></span><button id="camdicht">Sluiten</button><button class="hoofd" id="camstart">Start deze pagina</button></div><p id="camstand" role="status" style="min-height:1.5em;margin-bottom:0"></p></dialog>
+<div class="rij"><select id="camkeus" aria-label="Camera"></select><label class="vink"><input type="checkbox" id="camalles"> Ook knoppen die al een foto hebben</label><span class="vul"></span><button id="camzoek">Onderzoek alle figuren</button><button id="camdicht">Sluiten</button><button class="hoofd" id="camstart">Start deze pagina</button></div><p id="camstand" role="status" style="min-height:1.5em;margin-bottom:0"></p></dialog>
 <script>
 "use strict";
 const $=id=>document.getElementById(id), sleutel=new URLSearchParams(location.search).get("s")||"";
@@ -3685,6 +3763,216 @@ De show begint op een vaste tijd|The show starts at a set time
 De show telt af naar 0:00|The show counts down to midnight
 De show begint om|The show starts at
 Volume|Volume
+Onderzoek alle figuren|Identify all figures
+Klaar: alle figuren zijn gefotografeerd.|Done: all figures have been photographed.
+streep|line
+schuine streep|diagonal line
+korte streep|short line
+korte schuine streep|short diagonal line
+trap|staircase
+twee strepen|two lines
+twee streepjes|two dashes
+drie streepjes|three dashes
+zes streepjes|six dashes
+acht streepjes|eight dashes
+tien streepjes|ten dashes
+dertien streepjes|thirteen dashes
+aflopende streepjes|descending dashes
+staande streep|vertical line
+stippellijn|dotted line
+hekje|fence
+open kruis|open cross
+drie stralen|three rays
+plus|plus
+dikke balk|thick bar
+vier hoeken|four corners
+molen met vijf wieken|five-blade mill
+vijfpuntige ster|five-point star
+achtpuntige ster|eight-point star
+twaalfpuntige ster|twelve-point star
+drie blokken|three blocks
+rij blokjes|row of blocks
+lange balk|long bar
+trapje|small stairs
+V-trap|V stairs
+blokje|small square
+twee blokjes|two squares
+zigzag|zigzag
+grote zigzag|big zigzag
+fijne zigzag|fine zigzag
+vierkante spiraal|square spiral
+ring|ring
+tweede ring|second ring
+kleine ring|small ring
+middelgrote ring|medium ring
+halter|dumbbell
+drie ringen|three rings
+vier ringen|four rings
+zes ringen|six rings
+ringen in de hoeken|rings in the corners
+ringenboog|arc of rings
+klein rondje|tiny circle
+vier ringen in een boog|four rings in an arc
+onderbroken ring|broken ring
+drie bogen|three arcs
+vier bogen|four arcs
+twee bogen|two arcs
+nog twee bogen|two more arcs
+dubbele boog|double arc
+spiralenhalter|spiral dumbbell
+drie spiralen|three spirals
+spiralenboog|arc of spirals
+rustige golf|gentle wave
+staande golf|vertical wave
+tornado|tornado
+open bloem|open flower
+propeller|propeller
+twee sikkels|two crescents
+hoge boog|high arch
+staand streepje|vertical dash
+stippenring|dotted ring
+klein bloempje|small flower
+lichtpunt|light dot
+lichtpunt 2|light dot 2
+korte stippenlijn|short dotted line
+vier lichtpunten|four light dots
+stippenlijn 1|dotted line 1
+stippenlijn 2|dotted line 2
+stippenlijn 3|dotted line 3
+stippenlijn 4|dotted line 4
+stippenlijn 5|dotted line 5
+twee stippenlijnen|two dotted lines
+stippentrap|dotted stairs
+stippengolf|dotted wave
+fijne stippengolf|fine dotted wave
+losse stippenbalken|scattered dotted bars
+stippenvierkant|dotted square
+stippenvijfhoek|dotted pentagon
+stippenveelhoek|dotted polygon
+open stippenring|open dotted ring
+twee stippenbogen|two dotted arcs
+stippenboog|dotted arc
+kwart stippenboog|quarter dotted arc
+maan met bolletjes|moon with dots
+twee figuurtjes|two little figures
+kruipend dier|crawling animal
+flamingo|flamingo
+rennend dier|running animal
+vogel op tak|bird on branch
+kat met lange staart|cat with long tail
+drie straaljagers|three jets
+draak|dragon
+tuimelaar|tumbler
+kalender|calendar
+vliegende persoon|flying person
+springend dier|jumping animal
+rennende vrouw|running woman
+zwemmend dier|swimming animal
+voorovergebogen man|bending man
+wandelende cowboy|walking cowboy
+vogel met veren|bird with feathers
+komeet|comet
+snelle auto|fast car
+kwal|jellyfish
+zittende man|sitting man
+bloem|flower
+lelie|lily
+twee dieren|two animals
+man met knots|man with club
+muis|mouse
+twee paarden|two horses
+inktvis|squid
+dansgroep|dance group
+man met kar|man with cart
+zwemmende eenden|swimming ducks
+grote vogel|big bird
+drie vleermuizen|three bats
+stralenkrans|ring of rays
+man op stoel|man on chair
+poppetje met bloemen|figure with flowers
+clown|clown
+aap|monkey
+vechter|fighter
+rookkringen|smoke rings
+vonk|spark
+hoofd met stralen|head with rays
+draaiende ketting|spinning chain
+dier met hoorns|horned animal
+pinguin|penguin
+dansende vrouw|dancing woman
+springer|jumper
+lopend figuurtje|walking figure
+roeier|rower
+regenboogje|small rainbow
+gitarist|guitarist
+gitarist 2|guitarist 2
+danser en gitarist|dancer and guitarist
+danser 2|dancer 2
+danser 3|dancer 3
+gitarist 3|guitarist 3
+bloem en bloempje|big and small flower
+dansende ringenboog|dancing arc of rings
+dikke tollende balk|thick spinning bar
+draaiende sikkels|spinning crescents
+draaiende stippenring|spinning dotted ring
+draaiende zonnester|flipping sunstar
+drie blokken op reis|three traveling blocks
+dust devil|dust devil
+golvende propeller|rippling propeller
+kleurig bloempje|colorful small flower
+kloppend bloempje|pulsing small flower
+kloppende puntster|pulsing star
+kloppende sikkels|pulsing crescents
+paarse zwaaistraal|purple sweeping beam
+pentagram|pentagram
+rode zwaaistraal|red sweeping beam
+snel bloempje|fast small flower
+snelle balk|fast bar
+snelle bloemenmolen|fast pinwheel flower
+snelle ventilator|fast fan
+tollend bloempje|spinning small flower
+tollend blokje|spinning small square
+tollend hart|spinning heart
+tollend sterschild|spinning star shield
+tollend trapje|spinning small stairs
+tollende V-trap|spinning V stairs
+tollende balk|spinning bar
+tollende bloem|spinning flower
+tollende boog|spinning arch
+tollende grote zigzag|spinning big zigzag
+tollende muzieknoot|spinning music note
+tollende rij blokjes|spinning row of blocks
+tollende ruit|spinning diamond
+tollende zigzag|spinning zigzag
+tornado op reis|traveling tornado
+trapje en blokjes|stairs and blocks
+tuimelend bloempje|tumbling small flower
+tuimelende balk|tumbling bar
+tuimelende driehoek|tumbling triangle
+tuimelende ninjaster|tumbling ninja star
+ventilator op reis|traveling fan
+vierkante draaikolk|square whirlpool
+wild golvend hart|wild rippling heart
+zwaaiende straal|sweeping beam
+struisvogel|ostrich
+dier met gewei|animal with antlers
+twee toekans|two toucans
+samoerai|samurai
+paddenstoel|mushroom
+walvis|whale
+zwemmende inktvis|swimming squid
+kameel bij de piramides|camel at the pyramids
+zwemmende zwanen|swimming swans
+sfinx|sphinx
+vogel met tak|bird with branch
+bokser|boxer
+dolfijn|dolphin
+draaiende wereldbol|spinning globe
+drie stralen omhoog|three beams rising
+papegaai|parrot
+klappende danser|dance and clap
+lopen en draaien|walk and turn
+springend figuurtje|jumping figure
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -3696,7 +3984,7 @@ const ZINNEN=[
 [/^(Show|Rij|Aftelshow|Op de maat \((\d+) BPM\))( [+-]?[\d:]+)?: (.*)$/s,(m,a,b,c,d)=>`${b?`On the beat (${b} BPM)`:tr(a)}${c||""}: ${tr(d)}`],
 [/^Feestshow: (.*)$/,(m,a)=>"Party show: "+a],
 [/^(.*) staat klaar en begint om (.*)\. Een andere knop stopt hem\.$/,(m,a,b)=>`${tr(a)} is armed and starts at ${b}. Any other button stops it.`],
-[/^(.*) klaar\. De laser is uitgezet, controleer de muur\.$/,(m,a)=>`${tr(a)} finished. The laser is switched off, check the wall.`],[/^(.*) klaar\. Het laatste beeld blijft staan\.$/,(m,a)=>`${tr(a)} finished. The last image stays on.`],
+[/^Figuur (\d+) van (\d+)\. Nog ongeveer (\d+) min\.$/,"Figure $1 of $2. About $3 min left."],[/^Gestopt na (\d+) figuren\.$/,"Stopped after $1 figures."],[/^Gestopt na (\d+) figuren: de laser reageerde niet\.$/,"Stopped after $1 figures: the laser did not respond."],[/^(.*) klaar\. De laser is uitgezet, controleer de muur\.$/,(m,a)=>`${tr(a)} finished. The laser is switched off, check the wall.`],[/^(.*) klaar\. Het laatste beeld blijft staan\.$/,(m,a)=>`${tr(a)} finished. The last image stays on.`],
 [/^Verbinding hapert \((.*)\), opnieuw proberen\.\.\.$/,"Connection trouble ($1), trying again..."],
 [/^(UIT IS NIET GELUKT, gebruik de knop op de laser\. )?Fout: (.*)$/s,(m,a,b)=>(a?"SWITCHING OFF FAILED, use the button on the laser. ":"")+"Error: "+tr(b)],
 [/^type (\S+) versie (\S+) wordt niet ondersteund$/,"type $1 version $2 is not supported"],
@@ -3770,10 +4058,11 @@ const kopie=x=>JSON.parse(JSON.stringify(x)), klem=(v,a,b)=>Math.max(a,Math.min(
 /* ---- plaatjes ---- */
 let beweegt=null;setInterval(()=>{if(beweegt&&!document.hidden)hertekenStraks()},350);const fotos={},punten={};let wacht=new Map,wachtklok;
 function sleutelVan(s){return s.soort=="effect"?`effect:${s.groep}:${s.nummer}`:s.soort=="figuur"?`figuur:${s.groep}:${s.nummer}`:s.soort=="reeks"||s.soort=="figuren"?`${s.soort}:${s.naam}`:null}
-function naamVan(s){const n=D.namen[sleutelVan(s)];if(s.titel)return s.titel;if(n&&n.naam)return n.naam;if(s.tekst)return s.tekst;if(s.naam)return s.naam.replaceAll("_"," ");if(s.soort=="donker")return"donker";return`${s.groep} ${s.nummer}`}
+let nieuweNaam;function figuurNaam(s){if(!nieuweNaam){nieuweNaam=new Map;for(const p of Object.values(D.paginas))for(const x of p)if(x.soort=="figuren")nieuweNaam.set(JSON.stringify(x.beelden),x.naam)}return nieuweNaam.get(JSON.stringify(s.beelden))}
+function naamVan(s){const n=D.namen[sleutelVan(s)];if(s.titel)return s.titel;if(n&&n.naam)return n.naam;if(s.soort=="figuren"){const x=figuurNaam(s);if(x)return x}if((s.soort=="figuur"||s.soort=="effect")&&D.figuurnamen[s.groep]?.[s.nummer])return D.figuurnamen[s.groep][s.nummer];if(s.tekst)return s.tekst;if(s.naam)return s.naam.replaceAll("_"," ");if(s.soort=="donker")return"donker";return`${s.groep} ${s.nummer}`}
 function fotoVan(s){let u=null;const nm=D.namen[sleutelVan(s)];if(s.soort=="reeks"&&!["stampede","waterhole","flock","night_hunt"].includes(s.naam))u="reeks/"+s.naam;
-  const fg={lines:"Line",arcs:"Arc",bright_dots:"Bright",dots:"Dot",christmas:"Christmas"};if(s.soort=="figuren"){const b=s.beelden.find(x=>fg[x[0]]);if(b)u=`figuur/${fg[b[0]]}_${String(b[1]).padStart(3,"0")}`}
-  if(s.soort=="figuur"){const g={"lijnen":"Line","cirkels en spiralen":"Arc","grote stippen":"Bright","stippen":"Dot","kerst":"Christmas"}[s.groep];if(g)u=`figuur/${g}_${String(s.nummer).padStart(3,"0")}`}
+  const fg={lines:"WLine",arcs:"WArc",bright_dots:"WBright",animation_a:"WAnimA",animation_b:"WAnimB"};if(s.soort=="figuren"){const b=s.beelden.find(x=>fg[x[0]]);if(b)u=`figuur/${fg[b[0]]}_${String(b[1]).padStart(3,"0")}`}
+  if(s.soort=="figuur"){const g={"lijnen":"WLine","cirkels en spiralen":"WArc","grote stippen":"WBright","animaties 1":"WAnimA","animaties 2":"WAnimB"}[s.groep];if(g)u=`figuur/${g}_${String(s.nummer).padStart(3,"0")}`}
   if(s.soort=="effect"){const n=D.namen[sleutelVan(s)];if(n&&n.foto)u="foto/"+n.foto}
   const strook=!!(nm&&nm.cam);if(strook)u="cam/"+nm.cam;if(!u)return null;if(!fotos[u]){const i=new Image;i.src=`/${u}?s=${encodeURIComponent(sleutel)}`;fotos[u]={i,ok:false,strook};i.onload=()=>{fotos[u].ok=true;hertekenStraks()};}return fotos[u]}
 function lijnenVan(s){if(s.punten)return s.punten;if(s.soort!="tekst")return null;const k=JSON.stringify([s.tekst,s.kleur,s.hoogte,!!s.grof]);if(punten[k])return punten[k];
@@ -3861,6 +4150,17 @@ $("camstart").onclick=async()=>{if(camloopt){camloopt=false;return}camloopt=true
       if(!camloopt)break;const nm=D.namen[k]={...D.namen[k]};delete nm.cam;delete nm.donker;if(licht<12){nm.donker=true;donker++}else{nm.cam=(await vraag("plaatje",{sleutel:k,foto:strook.toDataURL("image/jpeg",.85)})).cam;goed++}await vraag("namen",{namen:D.namen})}
     $("camstand").textContent=`${camloopt?"Klaar":"Gestopt"}: ${goed} foto's gemaakt${donker?`, ${donker} bleven donker`:""}.`}catch{$("camstand").textContent="Gestopt: de laser reageerde niet. Wat al gelukt was, is bewaard."}
   camloopt=false;$("camstart").textContent="Start deze pagina";vraag("donker");vulLive()};
+/* Alle ingebouwde figuren een voor een, om na te gaan welk nummer op deze laser welk figuur is. */
+$("camzoek").onclick=async()=>{if(camloopt)return;camloopt=true;$("camstart").textContent="Stop";$("camzoek").disabled=true;const Z=480,k=document.createElement("canvas");k.width=k.height=Z;const kc=k.getContext("2d",{willReadFrequently:true});
+  const neem=async aantal=>{const v=$("cambeeld"),[x,y,u,w]=kaderC,B=v.videoWidth,H=v.videoHeight,bw=(u-x)*B,bh=(w-y)*H,s=Math.min(Z/bw,Z/bh);let uit=null;for(let i=0;i<aantal;i++){kc.fillStyle="#000";kc.fillRect(0,0,Z,Z);kc.drawImage(v,x*B,y*H,bw,bh,(Z-bw*s)/2,(Z-bh*s)/2,bw*s,bh*s);const d=kc.getImageData(0,0,Z,Z).data;if(!uit)uit=new Uint8ClampedArray(d);else for(let j=0;j<d.length;j++)if(d[j]>uit[j])uit[j]=d[j];await slaap(40)}return uit};
+  let n=0,l=[];try{l=(await vraag("onderzoek",{})).lijst;await vraag("donker");await slaap(2500);const leeg=await neem(6);
+    for(;n<l.length&&camloopt;n++){const[groep,nummer]=l[n],naam=`onderzoek ${groep} ${nummer}`;$("camstand").textContent=`Figuur ${n+1} van ${l.length}. Nog ongeveer ${Math.ceil((l.length-n)*2.6/60)} min.`;await vraag("onderzoek",{groep,nummer});let aan=false;
+      for(let i=0;i<60&&camloopt&&!aan;i++){await slaap(80);const q=await(await fetch("/stand",{headers:{"X-Sleutel":sleutel}})).json();if(q.soort=="fout")throw new Error("laser");aan=q.tekst=="Aan: "+naam}
+      if(!camloopt)break;if(!aan)throw new Error("laser");await slaap(700);const s=document.createElement("canvas");s.width=2*Z;s.height=Z;const c=s.getContext("2d");
+      for(let i=0;i<2;i++){const d=await neem(5),o=c.createImageData(Z,Z);for(let j=0;j<d.length;j+=4){for(let q=0;q<3;q++)o.data[j+q]=Math.min(255,Math.max(0,d[j+q]-leeg[j+q]-12)*1.7);o.data[j+3]=255}c.putImageData(o,i*Z,0);await slaap(200)}
+      await vraag("onderzoek",{groep,nummer,foto:s.toDataURL("image/jpeg",.8)})}
+    $("camstand").textContent=n>=l.length?"Klaar: alle figuren zijn gefotografeerd.":`Gestopt na ${n} figuren.`}catch{$("camstand").textContent=`Gestopt na ${n} figuren: de laser reageerde niet.`}
+  camloopt=false;$("camzoek").disabled=false;$("camstart").textContent="Start deze pagina";vraag("donker")};
 
 /* ---- tekst ---- */
 let tekstklok,tekstbeelden=[];
