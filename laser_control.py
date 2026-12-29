@@ -434,6 +434,108 @@ def dutch_steps():
     return steps
 
 
+def clock_step(number, part, color, seconds, minutes=False):
+    """Een groot getal in een ring die leegloopt. Weinig punten, dus rustig en helder. part: 1 = vol, 0 = leeg."""
+    height = 190 if number > 9 else 230 if minutes else 280
+    raised = 45 if minutes else 0
+    digits_ = [[x, y + raised] + rest for x, y, *rest in text_points(str(number), color, height, 36, thin=True)]
+    if minutes:
+        digits_ += [[x, y - 165] + rest for x, y, *rest in text_points("MIN", "wit", 62, 20, thin=True)]
+    count = max(2, round(20 * part))
+    ring = drawing_points([(COLORS["cyaan" if color != "cyaan" else "blauw"],
+                            arc(0, 0, 300, 300, 90, 90 - 360 * part, count))]) if part > 0 else []
+    return {"soort": "tekening", "naam": f"klok {number}", "kanalen": {}, "seconden": seconds, "punten": [[round(p[0]), round(p[1]), *p[2:]] for p in (*ring, *digits_)]}
+
+
+def long_dutch_steps():
+    """Tien minuten aftellen in het Nederlands. Elke minuut een klok, daartussen heldere figuren met weinig punten."""
+    emoji = {s["naam"]: s for s in emoji_steps()}
+
+    def show_it(name, seconds, group, picture, **channels):
+        return {**moving(name, (group, picture, 25, {"color": OWN, **channels})), "seconden": seconds}
+
+    def word(text, color, seconds, **more):
+        return {**text_step(text, seconds, color, **more), "zuinig": 60, "grof": True}
+    cyan = 40
+    oliebol = {"soort": "tekening", "naam": "oliebol", "kanalen": {}, "seconden": 3.75, "punten": drawing_points(
+        [(COLORS["geel"], [((215 + 14 * math.sin(5 * a)) * math.cos(a), (190 + 12 * math.sin(4 * a)) * math.sin(a))
+                           for a in (2 * math.pi * i / 36 for i in range(37))])]
+        + [(COLORS["wit"], [(x, y), (x + 26, y + 12)]) for x, y in ((-90, 90), (20, 120), (95, 40), (-20, 20), (-120, -20), (50, -70), (-50, -110))])}
+
+    def picture(name):
+        return {**emoji[name], "seconden": 3.75}
+    # per minuut: getal, kleur, drie figuren, plaatje, woord, drie figuren. Voor middernacht koel, daarna pas alle kleuren.
+    minutes = [
+        (10, "cyaan", [("horizon", "lines", 0, dict(color=BLUE, wave=140)), ("twee horizonnen", "lines", 5, dict(color=cyan)),
+                       ("golvende horizon", "arcs", 24, dict(color=BLUE, hmove=140))],
+         word("2027", "wit", 3.75), word("BIJNA!", "cyaan", 3.75),
+         [("ring van licht", "arcs", 0, dict(color=cyan, vflip=145)), ("ruit", "lines", 23, dict(color=BLUE, rotate=160)),
+          ("dansende ring", "arcs", 0, dict(color=VIOLET, hflip=145, vflip=160))]),
+        (9, "blauw", [("spiraal", "arcs", 19, dict(color=cyan, rotate=170)), ("paarse golf", "lines", 0, dict(color=VIOLET, wave=165)),
+                      ("achthoektunnel", "lines", 24, dict(color=BLUE, zoom=145, rotate=160))],
+         picture("slapen"), word("WAKKER?", "geel", 3.75),
+         [("vierkant", "lines", 22, dict(color=cyan, rotate=180)), ("sikkels", "arcs", 39, dict(color=VIOLET, rotate=185)),
+          ("kruislicht", "lines", 19, dict(color=BLUE, rotate=190))]),
+        (8, "paars", [("ventilator", "lines", 33, dict(color=cyan, rotate=190)), ("wervelwind", "arcs", 34, dict(color=WHITE, rotate=220, hmove=140)),
+                      ("twee golven", "lines", 5, dict(color=VIOLET, wave=150))],
+         oliebol, word("OLIEBOL?", "geel", 3.75),
+         [("driehoek", "lines", 21, dict(color=GREEN, hflip=145, rotate=165)), ("vierkante draaikolk", "lines", 47, dict(color=cyan, rotate=190)),
+          ("ninjaster", "lines", 27, dict(color=BLUE, rotate=200))]),
+        (7, "cyaan", [("boog", "arcs", 17, dict(color=GREEN, rotate=175)), ("ringen", "arcs", 8, dict(color=cyan, rotate=195)),
+                      ("horizon", "lines", 0, dict(color=GREEN, wave=170, flow=170))],
+         picture("proost"), word("SCHENK IN!", "cyaan", 3.75),
+         [("propeller", "arcs", 37, dict(color=VIOLET, rotate=205)), ("spiraal", "arcs", 19, dict(color=BLUE, rotate=200, hmove=145)),
+          ("windmolen", "lines", 32, dict(color=cyan, rotate=205))]),
+        (6, "groen", [("zigzag", "lines", 44, dict(color=VIOLET, hmove=150)), ("vijfpuntige ster", "lines", 29, dict(color=cyan, rotate=195)),
+                      ("dansende ring", "arcs", 0, dict(color=GREEN, hflip=160, vflip=175))],
+         word("2026", "blauw", 3.75, motion="kantelen"), word("DAG 2026!", "blauw", 3.75),
+         [("twee horizonnen", "lines", 5, dict(flow=180)), ("achthoektunnel", "lines", 24, dict(zoom=155, flow=170)),
+          ("ruit", "lines", 23, dict(flow=180, rotate=205))]),
+        (5, "geel", [("ring van licht", "arcs", 0, dict(flow=190, vflip=160)), ("ventilator", "lines", 33, dict(rotate=215)),
+                     ("regenbooggolf", "arcs", 24, dict(flow=180, hmove=150))],
+         picture("duim omhoog"), word("HALFWEG!", "groen", 3.75),
+         [("windmolen", "lines", 32, dict(rotate=215)), ("spiraal", "arcs", 19, dict(rotate=210)),
+          ("scherven", "arcs", 29, dict(rotate=210))]),
+        (4, "paars", [("propeller", "arcs", 37, dict(rotate=220)), ("horizon", "lines", 0, dict(flow=200, wave=165)),
+                      ("puntster", "lines", 31, dict(rotate=205))],
+         picture("muzieknoot"), word("DANSEN!", "paars", 3.75),
+         [("tuimelvierkant", "lines", 22, dict(hflip=155, vflip=170, flow=180)), ("bloem", "arcs", 38, dict(rotate=200)),
+          ("ninjaster", "lines", 27, dict(rotate=225, flow=180))]),
+        (3, "cyaan", [("vijf stralen", "lines", 20, dict(rotate=215)), ("dansende ring", "arcs", 0, dict(flow=200, hflip=170, vflip=185)),
+                      ("zaagblad", "arcs", 28, dict(rotate=215))],
+         picture("hand omhoog"), word("JAS AAN!", "wit", 3.75),
+         [("twee golven", "lines", 5, dict(flow=200, wave=160)), ("vierkante draaikolk", "lines", 47, dict(rotate=215, flow=190)),
+          ("windmolen", "lines", 32, dict(rotate=230))]),
+        (2, "rood", [("puntster", "lines", 30, dict(rotate=225)), ("spiraal", "arcs", 19, dict(rotate=230)),
+                     ("achthoektunnel", "lines", 24, dict(zoom=170, rotate=200, flow=200))],
+         picture("twee harten"), word("KUS KLAAR?", "rood", 3.75),
+         [("kloppend hart", "arcs", 32, dict(zoom=155)), ("ventilator", "lines", 33, dict(rotate=240)),
+          ("horizon", "lines", 0, dict(flow=220, wave=180))])]
+    steps = []
+    for number, color, first, image, text, last in minutes:
+        steps.append(clock_step(number, number / 10, color, 7.5, minutes=True))
+        steps += [show_it(name, 7.5, group, n, **ch) for name, group, n, ch in first]
+        steps += [{**image, "seconden": 3.75}, text]
+        steps += [show_it(name, 7.5, group, n, **ch) for name, group, n, ch in last]
+    # de laatste minuut: alleen tekeningen, dus zonder donkere wissels
+    for number, color in zip(range(60, 10, -5), ("cyaan", "cyaan", "blauw", "blauw", "paars", "paars", "groen", "groen", "geel", "geel")):
+        steps.append(clock_step(number, number / 60, color, 5 if number > 15 else 3.5))
+    steps.append({"soort": "donker", "seconden": 1.5})
+    steps += digits()
+    burst = [(COLORS[c], line) for c, line in rays(0, 0, 60, 300, ("rood", "geel", "groen", "cyaan", "paars", "wit"), 18)]
+    steps += [{"soort": "tekening", "naam": "0:00 knal", "kanalen": {"5": 30}, "seconden": 2.5, "punten": drawing_points(burst),
+               "middernacht": True},
+              word("2027", "geel", 4, motion="munt"), word("GELUKKIG", "groen", 2.2), word("NIEUWJAAR", "cyaan", 2.3)]
+    return steps
+
+
+def long_dutch_show():
+    """Met een vuurwerk als slot, voor wie er geen eigen show achter plakt."""
+    presets = preset_steps()
+    return [*long_dutch_steps(), *presets["Vuurpijl"], *presets["Proosten"], text_step("PROOST!", 4, "geel"),
+            *presets["Feestmix snel"], text_step("2027", 8, "cyaan", motion="munt")]
+
+
 def repo_steps():
     """De show uit de repo als losse stappen. De beelden zijn tekeningen, dus de tekst erin ligt vast."""
     if DATA_FILE.is_file():
@@ -477,6 +579,7 @@ def step_cue(step, at, room=5.0):
     kind, label = step["soort"], step_label(step)
     if kind == "tekst":
         budget = next((n for n in range(MAX_POINTS, 16, -2) if card_need(n) <= room), 16)
+        budget = max(16, min(budget, int(step.get("zuinig", budget))))     # minder punten: rustiger beeld
         points = text_points(step["tekst"], step["kleur"], step["hoogte"], budget, thin=True, coarse=step.get("grof", False))
         return show.frame(at, label, points, MOTIONS[step["beweging"]] or None)
     if kind == "tekening":
@@ -534,6 +637,7 @@ PERSONAL = ("Chip", "MAKE SURE", "YOUR TRINKET", "ALHUMDILLAH", "NASA", "BEHIND 
 
 
 SHOWS = {"kort, Nederlands (vanaf 1 minuut ervoor)": dutch_steps,
+         "lang, Nederlands (vanaf 10 minuten ervoor)": long_dutch_show,
          "lang, Engels, uit de repo (vanaf 10 minuten ervoor)": repo_steps}
 
 
@@ -1926,11 +2030,15 @@ def read_json(path, default):
         return default
 
 
+WRITING = threading.Lock()
+
+
 def write_json(path, data):
     path.parent.mkdir(exist_ok=True)
-    temporary = path.with_suffix(".tijdelijk")
-    temporary.write_text(json.dumps(data), encoding="utf-8")
-    temporary.replace(path)
+    with WRITING:                                       # twee keer tegelijk opslaan mag een bestand niet mengen
+        temporary = path.with_suffix(".tijdelijk")
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        temporary.replace(path)
 
 
 def safe_name(name):
@@ -2931,7 +3039,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen op een vaste tijd, of precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Show klaarzetten...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 33 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 34 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -3973,6 +4081,20 @@ papegaai|parrot
 klappende danser|dance and clap
 lopen en draaien|walk and turn
 springend figuurtje|jumping figure
+lang, Nederlands (vanaf 10 minuten ervoor)|long, Dutch (from 10 minutes before)
+horizon|horizon
+twee horizonnen|two horizons
+golvende horizon|waving horizon
+ring van licht|ring of light
+paarse golf|purple wave
+sikkels|crescents
+wervelwind|whirlwind
+twee golven|two waves
+boog|arch
+regenbooggolf|rainbow wave
+puntster|star
+oliebol|oliebol
+0:00 knal|0:00 burst
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
