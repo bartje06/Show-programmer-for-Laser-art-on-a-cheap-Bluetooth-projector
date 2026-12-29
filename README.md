@@ -60,7 +60,7 @@ Do a full rehearsal first: choose a moment 15 minutes from now instead of midnig
 
 ## Good to know
 
-- **Bluetooth is slow.** A detailed image takes about a second to send. Very short blocks may be left out, and the program tells you which ones.
+- **Bluetooth is slow.** A detailed image takes about a second to send. Blocks that do not fit in time are skipped. They are marked red on the timeline, with a list that takes you to each one.
 - **After a moving figure, allow some time.** Give moving blocks at least 4 seconds. The laser finishes a figure before it switches to text, so the program shortens figures just before a change.
 - **The laser does not respond?** Close the phone app, unplug the laser for 30 seconds, and restart the program.
 - **Text does not appear after a figure?** Run the test in **Settings > From motion to text** and choose the method that works on your laser.
