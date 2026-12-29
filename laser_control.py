@@ -1661,9 +1661,29 @@ class Laser(threading.Thread):
     async def play(self, cues, midnight, title, party_seconds=0, repeat=0, end=0):
         """repeat: na zoveel seconden begint alles opnieuw (0 = een keer). end: tijdstip waarop het klaar is.
         """
-        while await self.play_once(cues, midnight, title, party_seconds, end) and repeat:
+        while await self.play_once(cues, midnight, title, party_seconds, end):
+            if not repeat:
+                if title in ("Show", "Aftelshow"):
+                    await self.finish(title)
+                return
             midnight += repeat
             party_seconds = 0
+
+    async def finish(self, title):
+        """Na een show gaat de laser uit, ook als de verbinding net op het eind wegviel."""
+        until = time.monotonic() + 60
+        while not self.replaced():
+            try:
+                await self.execute(title, None)
+                if not self.replaced():
+                    self.report(f"{title} klaar. De laser is uitgezet, controleer de muur.", "uit")
+                return
+            except Exception as error:
+                await self.disconnect()
+                if time.monotonic() > until:
+                    raise
+                self.report(f"Verbinding hapert ({type(error).__name__}), opnieuw proberen...", "fout")
+                await asyncio.sleep(1)
 
     async def play_once(self, cues, midnight, title, party_seconds, end):
         """midnight op time.time(). Bij een verbroken verbinding gaat de show verder waar hij hoort te zijn.
@@ -2833,7 +2853,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen op een vaste tijd, of precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Show klaarzetten...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 30 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 31 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -3676,7 +3696,7 @@ const ZINNEN=[
 [/^(Show|Rij|Aftelshow|Op de maat \((\d+) BPM\))( [+-]?[\d:]+)?: (.*)$/s,(m,a,b,c,d)=>`${b?`On the beat (${b} BPM)`:tr(a)}${c||""}: ${tr(d)}`],
 [/^Feestshow: (.*)$/,(m,a)=>"Party show: "+a],
 [/^(.*) staat klaar en begint om (.*)\. Een andere knop stopt hem\.$/,(m,a,b)=>`${tr(a)} is armed and starts at ${b}. Any other button stops it.`],
-[/^(.*) klaar\. Het laatste beeld blijft staan\.$/,(m,a)=>`${tr(a)} finished. The last image stays on.`],
+[/^(.*) klaar\. De laser is uitgezet, controleer de muur\.$/,(m,a)=>`${tr(a)} finished. The laser is switched off, check the wall.`],[/^(.*) klaar\. Het laatste beeld blijft staan\.$/,(m,a)=>`${tr(a)} finished. The last image stays on.`],
 [/^Verbinding hapert \((.*)\), opnieuw proberen\.\.\.$/,"Connection trouble ($1), trying again..."],
 [/^(UIT IS NIET GELUKT, gebruik de knop op de laser\. )?Fout: (.*)$/s,(m,a,b)=>(a?"SWITCHING OFF FAILED, use the button on the laser. ":"")+"Error: "+tr(b)],
 [/^type (\S+) versie (\S+) wordt niet ondersteund$/,"type $1 version $2 is not supported"],
