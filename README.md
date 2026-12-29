@@ -9,12 +9,12 @@ The program is standalone. It runs on your own computer, opens in an Edge or Chr
 ## What it does
 
 - **Timeline editor.** Drag, cut, copy, paste, stretch and recolor blocks. Zoom in on the waveform and snap to the beat.
-- **Music.** Add several songs in a row, up to 60 minutes. Tempo and song sections are detected automatically.
+- **Music.** Add several songs, up to 60 minutes in total. Replace, remove or move each song. Tempo and song sections are detected automatically.
 - **Karaoke text.** Load a `.lrc`, `.srt` or `.vtt` file next to your song, or tap along to set the times yourself.
 - **Automatic show.** Generates a show from the music, which you can then adjust.
 - **Live mode.** Trigger figures with your keyboard and change color, size, motion and speed while they run.
 - **Text and drawing.** Type text, draw freehand, open an SVG, or pick from more than 2,000 icons.
-- **New Year's Eve.** Ready-made countdown shows that can be armed to hit 0:00 at midnight.
+- **New Year's Eve.** Ready-made countdown shows. Arm a show and it starts by itself, for example at 23:50, and reaches zero exactly at midnight.
 - **English and Dutch interface.** Switch with the flags at the top.
 
 ![Live mode with party figures](docs/live.png)
@@ -41,7 +41,7 @@ py -3 -m venv .venv
 .venv\Scripts\python laser_control.py
 ```
 
-The program opens on the **Settings** page and searches for your laser by itself. If it finds one, it connects and remembers it. If it finds several, you choose one from the list. Until then the other pages are greyed out; **Continue without laser** lets you prepare a show anyway.
+The program opens on the **Settings** page and searches for your laser by itself. If it finds one, it connects and remembers it. If it finds several, you choose one from the list. You can make and edit shows without a laser too.
 
 ## Make your first show
 
@@ -49,6 +49,14 @@ The program opens on the **Settings** page and searches for your laser by itself
 2. Click on the timeline to place the marker, then click an image below it. It appears at the marker.
 3. Press **space** to play from the marker.
 4. Click **Save**. Your shows stay on your own computer, in the folder `shows_eigen`.
+
+## Count down to midnight
+
+1. Open a countdown show, or your own show, and click **Arm for midnight...**.
+2. Check where midnight falls on the timeline and which moment it should be. The window shows exactly when the show starts.
+3. Click **Arm show**. Leave the program, the computer and the laser on, and switch off sleep mode.
+
+Do a full rehearsal first: choose a moment 15 minutes from now instead of midnight.
 
 ## Good to know
 

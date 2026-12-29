@@ -463,12 +463,12 @@ def step_cue(step, at, room=5.0):
     return show.Cue(at, "los", label, commands=commands)
 
 
-def steps_to_cues(steps):
-    """Beelden met tijden ten opzichte van de middernachtstap (of van het begin als die er niet is)."""
+def steps_to_cues(steps, zero=None):
+    """Beelden met tijden ten opzichte van zero seconden, of anders van de middernachtstap (of het begin)."""
     if not steps:
         raise ValueError("De show is nog leeg.")
     marked = next((i for i, s in enumerate(steps) if s.get("middernacht")), 0)
-    at = -sum(s["seconden"] for s in steps[:marked])
+    at = -zero if zero is not None else -sum(s["seconden"] for s in steps[:marked])
     cues, room = [], 5.0
     for step in steps:
         cues.append(step_cue(step, at, room))
@@ -1412,7 +1412,8 @@ class Laser(threading.Thread):
         """
         zero = time.monotonic() + midnight - time.time()
         start = zero + cues[0].send_start - 2
-        clock = dt.datetime.fromtimestamp(midnight + cues[0].at).strftime("%H:%M:%S")
+        moment = dt.datetime.fromtimestamp(midnight + cues[0].at)
+        clock = moment.strftime("%H:%M:%S" if moment.date() == dt.date.today() else "%d-%m %H:%M:%S")
         if time.monotonic() < start:
             self.report(f"{title} staat klaar en begint om {clock}. Een andere knop stopt hem.", "bezig")
         waiting = complete = True
@@ -1421,6 +1422,8 @@ class Laser(threading.Thread):
             try:
                 await self.connect()
                 if waiting:
+                    if time.monotonic() < start:
+                        self.report(f"{title} staat klaar en begint om {clock}. Een andere knop stopt hem.", "bezig")
                     if party_seconds and not await self.party(party_seconds, start):
                         return False
                     if not await self.pause(start):
@@ -1457,7 +1460,7 @@ class Laser(threading.Thread):
                 await self.disconnect()
                 complete = True
                 self.report(f"Verbinding hapert ({type(error).__name__}), opnieuw proberen...", "fout")
-                until = time.monotonic() + 1.5
+                until = time.monotonic() + (15 if waiting and start - time.monotonic() > 120 else 1.5)
                 while time.monotonic() < until:
                     if self.replaced():
                         return False
@@ -1980,25 +1983,29 @@ class Control:
 
     def do_middernacht(self, data):
         """oefenen: getal = alleen dat stuk (zoals -15), 'alles' = hele show nu, niets = echt om middernacht."""
-        steps = check_steps(data["stappen"])
-        if not any(s.get("middernacht") for s in steps):
+        steps, practice = check_steps(data["stappen"]), data.get("oefenen")
+        zero = float(data["nul"]) if data.get("nul") is not None else None      # plek op de tijdlijn waar het 0:00 is
+        if zero is None and not any(s.get("middernacht") for s in steps):
             raise ValueError("Kies eerst welk blok om 0:00 begint: klik het blok aan en dan op 'Begint om 0:00'.")
-        cues, practice = steps_to_cues(steps), data.get("oefenen")
+        if zero is not None and not 0 <= zero <= sum(s["seconden"] for s in steps):
+            raise ValueError("Het punt 0:00 ligt buiten je show.")
+        cues = steps_to_cues(steps, zero)
         first = float(practice) if practice not in (None, "alles") else None
         ready = prepare_cues(cues, first)
         if not ready:
             raise ValueError("Deze show heeft niets in dat stuk.")
         begin = cues[0].at if first is None else max(cues[0].at, first)
         if practice is None:
-            tomorrow = dt.date.today() + dt.timedelta(days=1)
-            midnight = dt.datetime.combine(tomorrow, dt.time()).timestamp()
+            midnight = float(data["tijd"])
+            if midnight < time.time() + 1:
+                raise ValueError("Dat moment is al voorbij. Kies een latere tijd.")
         else:
             midnight = time.time() - ready[0].send_start + 5
         party = 15 if data.get("feest") and practice is None else 0
         cues = [c for c in cues if first is None or c.at >= first]
-        result = self.launch("Aftelshow", cues, ready, midnight, 0, steps_to_cues(steps)[-1].at + steps[-1]["seconden"],
+        result = self.launch("Aftelshow", cues, ready, midnight, 0, steps_to_cues(steps, zero)[-1].at + steps[-1]["seconden"],
                              party=party)
-        whole = steps_to_cues(steps)[0].at
+        whole = steps_to_cues(steps, zero)[0].at
         self.running.update(basis=-whole, seek=begin - whole, begin=midnight + begin)
         return {**result, "show": self.running}
 
@@ -2428,7 +2435,7 @@ button:hover{border-color:#5b6b82}button:disabled{opacity:.4;cursor:default}
 button.hoofd{background:var(--groen);border-color:var(--groen);color:#062612;font-weight:600}
 button.aan{border-color:var(--groen);color:var(--groen)}
 :focus-visible{outline:2px solid var(--blauw);outline-offset:2px}
-select,input[type=text],input[type=number],textarea{background:#0c0f13;border:1px solid var(--rand);border-radius:8px;padding:7px 10px}
+select,input[type=datetime-local],input[type=text],input[type=number],textarea{background:#0c0f13;border:1px solid var(--rand);border-radius:8px;padding:7px 10px}
 input[type=range]{accent-color:var(--groen);width:100%}input[type=checkbox]{accent-color:var(--groen);width:17px;height:17px;vertical-align:-3px}
 label{color:var(--zacht)}label.vink{color:var(--tekst);cursor:pointer}
 header{grid-column:1/3;display:flex;align-items:center;gap:14px;padding:0 16px;background:var(--vlak);border-bottom:1px solid var(--rand)}
@@ -2438,7 +2445,7 @@ header h1{font-size:17px;margin:0;width:138px}
 #uit{background:var(--rood);border-color:var(--rood);color:#fff;font-weight:700;font-size:17px;padding:10px 26px}
 nav{background:var(--vlak);border-right:1px solid var(--rand);padding:12px 10px;display:flex;flex-direction:column;gap:6px}
 nav button{text-align:left;background:none;border-color:transparent;font-size:16px;padding:11px 14px}
-nav.slot button:not([data-s=instellen]){opacity:.35;pointer-events:none}body.slot #donker{opacity:.35;pointer-events:none}body.slot #instellen>*:not(#laserkaart):not(.waarschuwing){opacity:.35;pointer-events:none}#laserlamp{width:12px;height:12px;border-radius:50%;background:#59657a;flex:none}#laserlamp.aan{background:var(--groen)}nav button.aan{background:var(--vlak2);color:var(--tekst);border-color:var(--rand);font-weight:600}
+#laserlamp{width:12px;height:12px;border-radius:50%;background:#59657a;flex:none}#laserlamp.aan{background:var(--groen)}nav button.aan{background:var(--vlak2);color:var(--tekst);border-color:var(--rand);font-weight:600}
 main{overflow:auto;padding:16px;min-width:0}
 section{display:none;height:100%}section.aan{display:flex;flex-direction:column;gap:14px}
 [hidden]{display:none!important}#talen{display:flex;gap:6px;margin-right:8px}#talen button{padding:6px;line-height:0;opacity:.45;border:2px solid transparent}#talen button.aan{opacity:1;border-color:#35d07f}.bewerkbalk{border-color:#35d07f;margin-bottom:12px}.rij{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.vul{flex:1}
@@ -2478,7 +2485,7 @@ dialog{background:var(--vlak);color:var(--tekst);border:1px solid var(--rand);bo
 .waarschuwing{border-color:#8a6a1c;background:#2a2412}
 @media(max-width:1250px){.onder{grid-template-columns:280px minmax(0,1fr)}.tekenen{grid-template-columns:auto minmax(0,1fr) 270px}.twee{grid-template-columns:minmax(0,1fr) 260px}}
 </style></head><body>
-<header><h1>Laserbediening</h1><div id="stand"><i id="lampje"></i><span id="standtekst" role="status">Starten...</span></div>
+<header><h1>Laserbediening</h1><div id="stand"><i id="lampje"></i><span id="standtekst" role="status">Starten...</span><button id="laserknop">Zoek laser</button></div>
 <span id="talen"><button data-t="en" title="English"><svg viewBox="0 0 60 30" width="30" height="20" preserveAspectRatio="none" aria-hidden="true"><path fill="#012169" d="M0 0h60v30H0z"/><path stroke="#fff" stroke-width="6" d="M0 0l60 30M60 0L0 30"/><path stroke="#C8102E" stroke-width="2.4" d="M0 0l60 30M60 0L0 30"/><path stroke="#fff" stroke-width="10" d="M30 0v30M0 15h60"/><path stroke="#C8102E" stroke-width="6" d="M30 0v30M0 15h60"/></svg></button><button data-t="nl" title="Nederlands"><svg viewBox="0 0 3 2" width="30" height="20" aria-hidden="true"><path fill="#AE1C28" d="M0 0h3v.67H0z"/><path fill="#fff" d="M0 .667h3v.667H0z"/><path fill="#21468B" d="M0 1.333h3V2H0z"/></svg></button></span><button id="donker" title="Beeld weg, laser blijft klaar staan (Backspace)">Even donker</button><button id="schermvullend" title="F11">Schermvullend</button><button id="uit">LASER UIT (Esc)</button></header>
 <nav id="nav"><button data-s="live">Live</button><button data-s="tekst">Tekst</button><button data-s="tekenen">Tekenen</button><button data-s="show">Show maken</button><button data-s="instellen">Instellen</button></nav>
 <main>
@@ -2523,17 +2530,22 @@ Gelukkig nieuwjaar</textarea>
 <div class="knoppen" id="blokknoppen" style="margin-top:10px"><button id="bloktoon">Toon op laser</button><button id="blokbewerk">Bewerken</button><button id="blokkopie">Dupliceren</button><button id="blokknip">In tweeen bij streep</button><button id="blokweg">Weg (Delete)</button><button id="bloknul">Begint om 0:00</button></div>
 <p class="uitleg" style="margin-top:12px">Nieuwe beelden komen bij de streep. Sleep blokken naar elke gewenste tijd; lege stukken zijn donker. Rechtsklik voor knippen, kopieren en plakken. Sleep over een leeg stuk om meer blokken te kiezen. Muiswiel zoomt, Shift+muiswiel schuift.</p></div>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
-<div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Kies welk blok om 0:00 begint. Of open een van de aftelshows hierboven.</p><p><label class="vink"><input type="checkbox" id="feest"> Feestfiguren tot de show begint</label></p>
-<p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor middernacht</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
+<div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor 0:00...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser.</p><p id="zonderlaser" style="margin:8px 0 0"><button>Verder zonder laser</button></p></div><p class="uitleg">Versie 15 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 19 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
 <div class="kaart"><h2>Afsluiten</h2><p class="uitleg">Zet de laser uit en stopt het programma. Het venster sluiten doet hetzelfde.</p><p><button id="afsluiten">Laser uit en afsluiten</button></p></div><div class="kaart"><h2>Van beweging naar tekst</h2><p class="uitleg">Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van ongeveer een minuut. Je ziet steeds iets bewegen en daarna hoort een cijfer te komen: twee keer 1, twee keer 2, tot en met 5. Klik het laagste cijfer aan dat je allebei de keren goed zag.</p><div class="rij" style="margin-top:10px"><button class="hoofd" id="overgangtest">Test starten</button><span>Ik zag:</span><span id="overgang" style="display:flex;gap:6px"></span></div></div></section>
 </main>
 <div id="melding" role="alert"></div><div id="menu"></div>
-<dialog id="muziekdialoog" style="min-width:520px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p class="uitleg">Nieuwe nummers komen achter het laatste nummer. Je kunt er meer tegelijk kiezen. Je beelden blijven staan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muzieklaatste">Laatste weghalen</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div id="showlijst" style="min-width:560px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button value="nee">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
+<dialog id="nuldialoog" style="width:640px"><h2 style="margin-top:0">Klaarzetten voor 0:00</h2>
+<div class="rij"><label for="nulop" style="min-width:210px">0:00 valt op de tijdlijn op</label><input type="text" id="nulop" style="width:110px"><button id="nulstreep">Bij de streep</button><button id="nultien">10 minuten</button></div>
+<div class="rij" style="margin-top:10px"><label for="nultijd" style="min-width:210px">Moment van 0:00</label><input type="datetime-local" id="nultijd" step="1" style="width:230px"></div>
+<p id="nuluitleg" style="font-size:17px;font-weight:600;margin:16px 0 4px"></p><p class="uitleg" id="nulbeeld"></p>
+<p><label class="vink"><input type="checkbox" id="feest"> Feestfiguren tot de show begint</label></p>
+<p class="uitleg">Laat het programma, de laptop en de laser aan staan, met de laptop aan de lader. Zet slaapstand uit. De klok van je computer bepaalt het moment, dus zorg dat die gelijk loopt. Eerst een generale? Kies hierboven een moment over een kwartier.</p>
+<div class="rij" style="margin-top:14px"><button class="hoofd" id="nulstart">Klaarzetten</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Annuleren</button></div></dialog><dialog id="muziekdialoog" style="min-width:760px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p style="margin:10px 0"><label class="vink"><input type="checkbox" id="muziekmee"> Latere nummers en beelden schuiven mee als je een begintijd verandert</label></p><p class="uitleg">Nieuwe nummers komen achter het laatste nummer. Haal je een nummer weg, dan wordt het daar stil. Je beelden blijven staan. Ctrl+Z maakt ook dit ongedaan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div id="showlijst" style="min-width:560px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button value="nee">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
 <dialog id="songdialoog" style="width:760px"><h2 style="margin-top:0">Songtekst op de muziek</h2><div id="songinvoer"><p class="uitleg" id="songstand"></p><textarea id="songtekst" spellcheck="false" style="width:100%;height:230px;margin:10px 0" aria-label="Songtekst"></textarea>
 <div class="rij"><button id="songopen">Timingbestand openen...</button><button id="songtik">Meetikken op de muziek</button><button id="songlrc">Bewaar als .lrc</button></div>
 <div class="rij" style="margin-top:14px"><div class="kleuren" id="songkleur"></div><label class="vink"><input type="checkbox" id="songwissel"> Elke regel andere kleur</label><label class="vink"><input type="checkbox" id="songhoofd" checked> Hoofdletters (sneller en scherper)</label></div>
@@ -3148,10 +3160,28 @@ Niet verbonden|Not connected
 Zoek laser|Search for laser
 Zoek andere laser|Search for another laser
 Verbind|Connect
-Verder zonder laser|Continue without laser
 Kies hieronder je laser.|Choose your laser below.
 meer lasers gevonden. Kies er een bij Instellen.|several lasers found. Choose one in Settings.
-Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser.|Switch the laser on and close the app on your phone: only one device can be connected at a time. The program remembers your laser.
+Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.|Switch the laser on and close the app on your phone: only one device can be connected at a time. The program remembers your laser. You can make shows without a laser.
+Latere nummers en beelden schuiven mee als je een begintijd verandert|Later songs and images move along when you change a start time
+Nieuwe nummers komen achter het laatste nummer. Haal je een nummer weg, dan wordt het daar stil. Je beelden blijven staan. Ctrl+Z maakt ook dit ongedaan.|New songs are added after the last one. If you remove a song, that part becomes silent. Your images stay in place. Ctrl+Z also undoes this.
+Vervangen...|Replace...
+geen muziek|no music
+Laser-instellingen|Laser settings
+Je show staat klaar en stopt dan. Toch doorgaan?|Your show is armed and will be stopped. Continue anyway?
+Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.|Let your show start by itself and count down to zero exactly at 0:00.
+Klaarzetten voor 0:00...|Arm for midnight...
+Klaarzetten voor 0:00|Arm for midnight
+Klaarzetten|Arm show
+0:00 valt op de tijdlijn op|Midnight on the timeline is at
+Bij de streep|At the marker
+10 minuten|10 minutes
+Moment van 0:00|Moment of midnight
+Vul in waar 0:00 op de tijdlijn valt.|Enter where midnight falls on the timeline.
+Het punt 0:00 ligt buiten je show.|The midnight point is outside your show.
+Dat moment is al voorbij. Kies een latere tijd.|That moment has passed. Choose a later time.
+Op 0:00 is het donker.|At midnight it is dark.
+Laat het programma, de laptop en de laser aan staan, met de laptop aan de lader. Zet slaapstand uit. De klok van je computer bepaalt het moment, dus zorg dat die gelijk loopt. Eerst een generale? Kies hierboven een moment over een kwartier.|Keep the program, laptop and laser on, with the laptop plugged in. Switch off sleep mode. Your computer clock sets the moment, so make sure it is correct. Want a dress rehearsal? Choose a moment 15 minutes from now above.
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -3179,6 +3209,9 @@ const ZINNEN=[
 [/^(.*) \(niet opgeslagen\)$/,"$1 (not saved)"],[/^Aftelshow: (.*)$/,(m,a)=>"Countdown: "+tr(a)],
 [/^Eerst je wijzigingen in "(.*)" opslaan\?$/,'Save your changes in "$1" first?'],
 [/^Er is al een show "(.*)"\. Vervangen\?$/,'There already is a show "$1". Replace it?'],[/^Show "(.*)" verwijderen\?$/,'Delete show "$1"?'],
+[/^De show begint (.*) om ([\d:]+), (\S+) voor 0:00\.$/,"The show starts on $1 at $2, $3 before midnight."],[/^De show had al moeten beginnen en springt meteen naar het goede punt\. 0:00 is op (.*) om (.*)\.$/,"The show should have started already and will jump to the right point. Midnight is on $1 at $2."],[/^Op 0:00 zie je: (.*)$/,"At midnight you see: $1"],
+[/^duurt ([\d:]+)$/,"lasts $1"],[/^(.*) weghalen\?$/,"Remove $1?"],[/^(.*) loopt door in (.*) en wordt daar afgekapt\. Doorgaan\?$/,"$1 runs into $2 and will be cut off there. Continue?"],
+[/^(.*) is (\S+) te lang voor deze plek\..*$/,"$1 is $2 too long for this place. OK: later songs and images move along. Cancel: the song is cut off."],[/^(.*) is vervangen door (.*)\.$/,"$1 has been replaced by $2."],[/^(.*) begint nu op (.*)\.$/,"$1 now starts at $2."],
 [/^Opgeslagen als (.*)\.$/,"Saved as $1."],[/^(.*) is verwijderd\.$/,"$1 has been deleted."],[/^(.*) is weg\. Je beelden staan er nog\.$/,"$1 has been removed. Your images are still there."],
 [/^(.*) is niet te lezen\. Er is niets veranderd\.$/,"$1 cannot be read. Nothing has changed."],
 [/^In je show gezet op (.*)\.$/,"Added to your show at $1."],[/^(\d+) beelden in je show gezet op (.*)\.$/,"$1 images added to your show at $2."],
@@ -3217,7 +3250,11 @@ const KLEUR={rood:"#ff4a3a",groen:"#35f060",blauw:"#5577ff",geel:"#ffe23a",cyaan
 const NR=[null,"rood","groen","blauw","geel","cyaan","paars","wit"].map(k=>KLEUR[k]);
 const TOETS="1234567890qwertyuiopasdfghjkl;zxcvbnm,./", MAX=340;
 let D,S={stappen:[],muziek:null},stand={},pagina="Laseranimaties",actief=-1,tab="live";
+/* Seconden tot een klaargezette show begint, of 0. */
+const klaarVoor=()=>stand.show?.klaar?Math.max(0,stand.show.begin-Date.now()/1000):0;
+const STOPT=new Set(["toon","speel","auto","donker","in_laser","kies_laser","overgangtest","zoek_laser","verbind","middernacht"]);
 async function vraag(wat,data={}){
+  if(STOPT.has(wat)&&klaarVoor()>1){if(wat=="verbind")return{};if(!confirm("Je show staat klaar en stopt dan. Toch doorgaan?"))throw new Error("show blijft klaarstaan")}
   let a;try{const r=await fetch("/"+wat,{method:"POST",headers:{"X-Sleutel":sleutel},body:JSON.stringify(data)});a=await r.json()}
   catch{meld("Het programma op de computer reageert niet. Start het opnieuw.",true);throw new Error("weg")}
   if(a.fout){meld(a.fout,true);throw new Error(a.fout)}return a}
@@ -3249,16 +3286,17 @@ function plaat(s){const cv=document.createElement("canvas");cv.dataset.stap="";c
 function vak(s,klik,toets){const b=document.createElement("button");b.className="vak";b.style.setProperty("--soort",SOORT[s.soort][1]);b.title=naamVan(s);b.append(plaat(s));const n=document.createElement("span");n.textContent=naamVan(s);b.append(n);if(toets){const k=document.createElement("kbd");k.textContent=toets.toUpperCase();b.append(k)}b.onclick=klik;if(D.namen[sleutelVan(s)]?.cam){b.onmouseenter=()=>beweegt=s;b.onmouseleave=()=>{beweegt=null;hertekenStraks()}}return b}
 
 /* ---- navigatie ---- */
-/* Zolang er nog nooit verbinding was, is alleen Instellen bruikbaar. Daarna blijft alles open, ook als bluetooth even wegvalt. */
-let slot=true,laserProbeer=0;
+/* Zonder laser begint het programma bij Instellen en blijft het af en toe zoeken; alles is gewoon te gebruiken. */
+let zoektNog=true,laserProbeer=0;
 function toonLaser(n){const l=n.laser,bezig=n.soort=="bezig",lijst=(l.gevonden||[]).filter(x=>!n.verbonden||x.adres!=l.adres);
-  if(slot&&n.verbonden){zetSlot(false);ga("live")}else if(slot&&!bezig&&!(l.gevonden?.length>1)&&Date.now()>laserProbeer){if(laserProbeer)vraag("verbind");laserProbeer=Date.now()+20000}
+  if(zoektNog&&n.verbonden){zoektNog=false;if(tab=="instellen"&&!anders)ga("live")}else if(zoektNog&&!bezig&&!n.loopt&&luisterStart==null&&!(l.gevonden?.length>1)&&Date.now()>laserProbeer){if(laserProbeer)vraag("verbind");laserProbeer=Date.now()+30000}
   $("laserlamp").className=n.verbonden?"aan":"";$("lasernaam").textContent=n.verbonden?"Verbonden":bezig?n.tekst:"Niet verbonden";$("laseruitleg").textContent=n.verbonden?`${l.naam} (${l.adres})`:n.soort=="fout"?n.tekst:"";
-  $("laserzoek").disabled=bezig||n.loopt;$("laserzoek").textContent=n.verbonden?"Zoek andere laser":"Zoek laser";$("zonderlaser").hidden=!slot;
+  $("laserzoek").disabled=bezig||n.loopt;$("laserknop").textContent=n.verbonden?"Laser-instellingen":"Zoek laser";$("laserzoek").textContent=n.verbonden?"Zoek andere laser":"Zoek laser";
   const k=JSON.stringify([lijst,bezig]);if($("laserlijst").dataset.k!=k){$("laserlijst").dataset.k=k;$("laserlijst").replaceChildren(...lijst.map(x=>{const d=document.createElement("div");d.className="rij";d.style.marginTop="10px";const b=document.createElement("span");b.style.flex=1;b.textContent=`${x.naam} (${x.adres})`;const e=document.createElement("button");e.textContent="Verbind";e.disabled=bezig;e.onclick=()=>{stopGeluid();vraag("kies_laser",x)};d.append(b,e);return d}))}}
-function zetSlot(aan){slot=aan;$("nav").classList.toggle("slot",aan);document.body.classList.toggle("slot",aan)}
-$("laserzoek").onclick=()=>{stopGeluid();laserProbeer=Date.now()+20000;vraag("zoek_laser")};$("zonderlaser").onclick=()=>{zetSlot(false);ga("show")};
-function ga(s){if(slot&&s!="instellen")return;tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();hertekenStraks()}
+$("laserknop").onclick=()=>{anders=true;ga("instellen");$("laserkaart").scrollIntoView();if(!stand.verbonden&&stand.soort!="bezig"&&!stand.loopt)$("laserzoek").click()};
+let anders=false;$("nav").addEventListener("click",()=>anders=true);
+$("laserzoek").onclick=()=>{stopGeluid();laserProbeer=Date.now()+30000;vraag("zoek_laser")};
+function ga(s){tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();hertekenStraks()}
 $("nav").onclick=e=>e.target.dataset.s&&ga(e.target.dataset.s);
 $("uit").onclick=()=>{stopGeluid();vraag("uit")};$("donker").onclick=()=>vraag("donker");
 $("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
@@ -3407,10 +3445,11 @@ S.b=[];
 const eind=b=>b.t+b.seconden,duur=()=>S.b.reduce((m,b)=>Math.max(m,eind(b)),0),eerste=()=>[...gekozen].sort((a,b)=>a.t-b.t)[0],rond=x=>Math.round(x*1e4)/1e4;
 function uitStappen(l){let t=0;const u=[];for(const s of l||[]){if(s.soort!="donker")u.push({...kopie(s),t:rond(t)});t+=s.seconden}return u}
 function stappen(tot=0){const u=[];let nu=0;for(const b of[...S.b].sort((a,c)=>a.t-c.t)){const s=kopie(b),gat=b.t-nu;delete s.t;if(gat>.02){if(gat<.35){if(u.length)u.at(-1).seconden+=gat;else s.seconden+=gat}else u.push({soort:"donker",seconden:gat})}u.push(s);nu=eind(b)}if(tot-nu>.5)u.push({soort:"donker",seconden:tot-nu});u.forEach(s=>s.seconden=rond(s.seconden));return u}
-function wijzig(f){showOud=[...showOud.slice(-79),kopie(S.b)];showVerder=[];f();bewerk=null;toonBewerk();naWijziging()}
+const stand2=()=>Object.assign(kopie(S.b),{m:S.muziek?kopie(S.muziek):null});
+function wijzig(f){showOud=[...showOud.slice(-79),stand2()];showVerder=[];f();bewerk=null;toonBewerk();naWijziging()}
 function naWijziging(){S.b.sort((a,b)=>a.t-b.t);gekozen=new Set([...gekozen].filter(b=>S.b.includes(b)));bewaar();toonBlok();maakLengte()}
 function bewaar(vuil=true){S.vuil=vuil&&(S.b.length>0||!!S.naam);toonNaam();clearTimeout(bewaarklok);bewaarklok=setTimeout(()=>vraag("bewaar",{stappen:stappen(),muziek:S.muziek,naam:S.naam,vuil:S.vuil}),500)}
-function herstelShow(verder){const van=verder?showVerder:showOud,naar=verder?showOud:showVerder;if(!van.length)return;naar.push(kopie(S.b));S.b=van.pop();gekozen=new Set;naWijziging()}
+function herstelShow(verder){const van=verder?showVerder:showOud,naar=verder?showOud:showVerder;if(!van.length)return;naar.push(stand2());const v=van.pop();S.b=[...v];gekozen=new Set;if(v.m!==undefined&&v.m?.naam!=S.muziek?.naam){stopGeluid();S.muziek=v.m;haalMuziek().then(()=>bewaar())}naWijziging()}
 /* Maakt plaats: de vaste blokken blijven zoals ze zijn, andere worden korter of schuiven opzij. */
 function maakPlaats(vast){let weg=0;for(const f of[...vast].sort((a,b)=>a.t-b.t))for(const o of[...S.b]){if(vast.has(o)||eind(o)<=f.t+.001||o.t>=eind(f)-.001)continue;const staart=eind(o)-eind(f),kop=f.t-o.t;
     if(kop>=.5){if(staart>=1&&!/tekst|scroll/.test(o.soort)){const n=kopie(o);delete n.middernacht;n.t=eind(f);n.seconden=staart;S.b.push(n)}o.seconden=kop}
@@ -3472,7 +3511,7 @@ const SOORT={tekst:["#4b3a08","#ffcc4d"],scroll:["#4b3a08","#ffcc4d"],tekening:[
 const RH=30,DH=24,GH=88,GY=RH+DH,BY=GY+GH+8,BH=86,vakel=$("lijnvak"),cvl=$("lijn");let sleep=null;
 const totaal=()=>Math.max(duur()+5,streep+5,audio?audio.duration:0,20);
 function maakLengte(){const b=Math.max(totaal()*zoom,vakel.clientWidth);$("lengte").style.width=b+"px";tekenLijn()}
-function klokTekst(t,d=1){const m=Math.floor(t/60),s=t-m*60;return m+":"+s.toFixed(d).padStart(d?3+d:2,"0")}
+function klokTekst(t,d=1){t=Math.round(t*10**d)/10**d;const m=Math.floor(t/60),s=t-m*60;return m+":"+s.toFixed(d).padStart(d?3+d:2,"0")}
 function tekenLijn(){if(!vakel.clientWidth)return;const b=vakel.clientWidth,h=vakel.clientHeight;cvl.style.width=b+"px";cvl.style.height=h+"px";const[c]=vlak(cvl,b,h),x0=vakel.scrollLeft,X=t=>t*zoom-x0,t0=x0/zoom,t1=(x0+b)/zoom;
   c.fillStyle="#141920";c.fillRect(0,0,b,RH);
   const trap=[.1,.5,1,5,10,30,60,300],groot=[1,5,10,15,30,60,120,300].find(s=>s*zoom>=70)||600,klein=trap.find(s=>s*zoom>=8)||600;
@@ -3504,7 +3543,7 @@ cvl.onpointerdown=e=>{if(e.button)return;vakel.focus({preventScroll:true});const
   if(p.soort=="leeg"){if(!e.ctrlKey&&!e.shiftKey)gekozen=new Set;zetStreep(p.t);sleep={soort:"vak",t0:p.t,t:p.t,x:e.clientX,basis:new Set(gekozen)};toonBlok();return}
   if(e.ctrlKey||e.shiftKey){if(e.shiftKey&&gekozen.size){const l=[...gekozen,p.b],a=Math.min(...l.map(b=>b.t)),z=Math.max(...l.map(eind));gekozen=new Set(S.b.filter(b=>b.t>=a-.001&&eind(b)<=z+.001))}else gekozen.has(p.b)?gekozen.delete(p.b):gekozen.add(p.b);toonBlok();return}
   if(!gekozen.has(p.b))gekozen=new Set([p.b]);const o=p.soort=="rand"&&S.b.find(b=>b!==p.b&&Math.abs(p.kant=="r"?b.t-eind(p.b):eind(b)-p.b.t)<.03);
-  sleep={...p,buur:o||null,x:e.clientX,bewogen:false,oud:kopie(S.b),van:new Map([...gekozen].map(b=>[b,b.t])),a:p.b.t,z:eind(p.b),ba:o?o.t:0,bz:o?eind(o):0};toonBlok()};
+  sleep={...p,buur:o||null,x:e.clientX,bewogen:false,oud:stand2(),van:new Map([...gekozen].map(b=>[b,b.t])),a:p.b.t,z:eind(p.b),ba:o?o.t:0,bz:o?eind(o):0};toonBlok()};
 cvl.onpointermove=e=>{const p=opLijn(e);if(!sleep){cvl.style.cursor={rand:"ew-resize",blok:"grab",tijd:"pointer"}[p.soort]||"default";return}if(sleep.soort=="nieuw")return;
   if(sleep.soort=="tijd"){zetStreep(p.t);return}if(!sleep.bewogen&&Math.abs(e.clientX-sleep.x)<4)return;sleep.bewogen=true;
   const r=vakel.getBoundingClientRect();if(e.clientX>r.right-30)vakel.scrollLeft+=14;else if(e.clientX<r.left+30)vakel.scrollLeft-=14;
@@ -3569,7 +3608,7 @@ async function openBestanden(l,vervang){const liedjes=l.filter(f=>/^audio\//.tes
 addEventListener("dragover",e=>{if([...e.dataTransfer.types].includes("Files"))e.preventDefault()});addEventListener("drop",e=>{if(e.dataTransfer.files.length){e.preventDefault();ga("show");openBestanden([...e.dataTransfer.files])}});
 
 /* ---- muziek ---- */
-let ctx,audio=null,pieken=[],bron=null,luisterStart=null,geplandVoor=null;
+let ctx,audio=null,pieken=[],bron=null,luisterStart=null,geplandVoor=null,muziekStraks=false;
 const maakCtx=()=>{ctx=ctx||new AudioContext({latencyHint:"playback"});if(ctx.state=="suspended")ctx.resume();return ctx};
 const vertraging=()=>klem(+$("vertraging").value||0,-1,3);
 /* Meer nummers achter elkaar: elk nummer heeft een eigen begin, tempo en songtekst; het geluid is een samengevoegd bestand. */
@@ -3577,23 +3616,48 @@ const titel=m=>m.naam.replace(/\.\w+$/,""),nummers=()=>{const m=S.muziek;if(!m)r
 function toonMaat(){if(!audio||!S.muziek)return;const m=lied(streep);for(const[i,v]of[["songbpm",m.bpm],["songtel",rond(m.eerste-m.t)]])if(document.activeElement!=$(i))$(i).value=v}
 const MUZIEK="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.lrc,.srt,.vtt",voegToeKnop=vervang=>kiesBestand(MUZIEK,l=>{$("muziekdialoog").close();openBestanden(l,vervang)},true);
 $("muziek").onclick=()=>{if(!audio){voegToeKnop(false);return}toonMuziek();$("muziekdialoog").showModal()};
-function toonMuziek(){$("muzieklijst").replaceChildren(...nummers().map((m,i)=>{const d=document.createElement("div");d.style.padding="6px 0";d.textContent=`${i+1}. ${titel(m)}  (${klokTekst(m.t,0)} tot ${klokTekst(eindeLied(m),0)})`;return d}));$("muzieklaatste").hidden=nummers().length<2}
+/* Hoe lang een nummer echt duurt; bij oudere shows zoeken we waar het stil wordt. */
+function duurVan(m){if(m.duur==null){const st=audio.sterkte;let i=Math.min(st.length,Math.round(eindeLied(m)*10))-1;const van=Math.round(m.t*10);while(i>van&&st[i]<.0005)i--;m.duur=i>van?rond(Math.min((i+4)/10,eindeLied(m))-m.t):0}return m.duur}
+const leesTijd=s=>{const d=String(s).trim().replace(",",".").split(":").map(Number);return d.some(x=>!isFinite(x)||x<0)?null:d.reduce((a,b)=>a*60+b,0)};
+let muziekBezig=false;
+function toonMuziek(){$("muzieklijst").replaceChildren(...nummers().map((m,i)=>{const d=document.createElement("div"),b=document.createElement("b"),l=document.createElement("span"),t=Object.assign(document.createElement("input"),{type:"text"}),k=(n,f)=>{const e=document.createElement("button");e.textContent=n;e.disabled=muziekBezig;e.onclick=()=>muziekKlus(f);return e};
+  d.className="rij";d.style.cssText="padding:6px 0;flex-wrap:nowrap";b.textContent=`${i+1}. ${titel(m)}`;b.style.cssText="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";l.className="uitleg";l.textContent=duurVan(m)?`duurt ${klokTekst(m.duur,0)}`:"geen muziek";t.value=klokTekst(m.t);t.disabled=muziekBezig;t.setAttribute("aria-label","Begint op");t.style.width="84px";t.onchange=()=>{const v=leesTijd(t.value);if(v==null||Math.abs(v-m.t)<.05){t.value=klokTekst(m.t);return}muziekKlus(()=>verzetNummer(m,v))};
+  const w=document.createElement("span");w.className="uitleg";w.textContent="Begint op";d.append(b,l,w,t,k("Vervangen...",()=>kiesBestand("audio/*,.mp3,.m4a,.wav,.flac,.ogg",f=>muziekKlus(()=>vervangNummer(m,f)))),k("Weghalen",()=>haalNummerWeg(m)));return d}))}
+async function muziekKlus(f){if(muziekBezig)return;const p=f();if(!p?.then)return;muziekBezig=true;toonMuziek();try{await p}finally{muziekBezig=false;if(audio&&S.muziek)toonMuziek();else $("muziekdialoog").close()}}
+/* Bouwt de muziek opnieuw op. l: [{m, geluid, van}]; schuif verandert blokken en songdelen. */
+async function herbouw(l,delen,schuif){l.sort((a,b)=>a.m.t-b.m.t);for(let i=0;i+1<l.length;i++){const a=l[i].m,b=l[i+1].m;if(a.t+a.duur>b.t+.05&&!confirm(`${titel(a)} loopt door in ${titel(b)} en wordt daar afgekapt. Doorgaan?`))return false}
+  stopGeluid();if(!l.length){wijzig(()=>{S.muziek=null;audio=null;schuif?.()});laadNr++;klaarMuziek();return true}
+  const lang=l.map(({m},i)=>Math.min(m.duur,(l[i+1]?.m.t??1e9)-m.t)),tot=Math.max(1,...l.map(({m},i)=>m.t+lang[i]));
+  const naam=await mengGeluid(l.map((x,i)=>({geluid:x.geluid,t:x.m.t,van:x.van,lengte:lang[i],af:lang[i]<x.m.duur-.05})).filter(p=>p.lengte>.05),tot);if(!naam)return false;
+  wijzig(()=>{schuif?.();S.muziek={naam,bpm:l[0].m.bpm,eerste:l[0].m.eerste,delen:delen.sort((a,b)=>a.t-b.t),nummers:l.map(({m},i)=>({...m,duur:rond(lang[i])}))}});await haalMuziek();bewaar();return true}
+const stukken=()=>nummers().map(m=>(duurVan(m),{m:{...m},oud:m,geluid:audio,van:m.t})),inNummer=(m,t)=>t>=m.t-.01&&t<eindeLied(m)-.01;
+async function haalNummerWeg(m){if(!confirm(`${titel(m)} weghalen?`))return;const delen=(S.muziek.delen||[]).filter(d=>!inNummer(m,d.t));if(await herbouw(stukken().filter(x=>x.oud!==m),delen))meld(`${titel(m)} is weg. Je beelden staan er nog.`)}
+/* Alles vanaf tijd t opschuiven: latere nummers, songdelen en blokken. */
+const opschuiven=(l,delen,t,dt)=>{for(const x of l)if(x.m.t>=t-.01){x.m.t=rond(x.m.t+dt);x.m.eerste=rond(x.m.eerste+dt)}delen.forEach(d=>{if(d.t>=t-.01)d.t=rond(d.t+dt)});return()=>{const s=new Set(S.b.filter(b=>b.t>=t-.05));s.forEach(b=>b.t=rond(Math.max(0,b.t+dt)));if(dt<0)maakPlaats(s)}};
+async function vervangNummer(m,f){const oud=audio,oudPieken=pieken,l=stukken(),x=l.find(y=>y.oud===m),volgende=nummers()[nummers().indexOf(m)+1];let delen=(S.muziek.delen||[]).filter(d=>!inNummer(m,d.t)).map(d=>({...d})),a,nieuw;
+  try{a=await ladenVan(await f.arrayBuffer());nieuw=zoekDelen({bpm:a.bpm,eerste:a.eerste})}catch{audio=oud;pieken=oudPieken;klaarMuziek();meld(`${f.name} is niet te lezen. Er is niets veranderd.`,true);return}
+  x.geluid=audio;x.van=0;audio=oud;pieken=oudPieken;x.m={t:m.t,naam:f.name,bpm:a.bpm,eerste:rond(m.t+a.eerste),duur:rond(x.geluid.duration)};
+  let schuif;const over=volgende?rond(m.t+x.m.duur-volgende.t):0;if(over>.05&&confirm(`${titel(x.m)} is ${klokTekst(over)} te lang voor deze plek. OK: de nummers en beelden erna schuiven op. Annuleren: het nummer wordt afgekapt.`))schuif=opschuiven(l.filter(y=>y!==x),delen,volgende.t,over);
+  delen.push(...nieuw.map(d=>({...d,t:rond(d.t+m.t)})).filter(d=>!volgende||schuif||d.t<volgende.t));
+  if(await herbouw(l,delen,schuif))meld(`${titel(m)} is vervangen door ${titel(x.m)}.`)}
+async function verzetNummer(m,t){const l=stukken(),delen=(S.muziek.delen||[]).map(d=>({...d})),dt=rond(t-m.t);let schuif;
+  if($("muziekmee").checked)schuif=opschuiven(l,delen,m.t,dt);else{delen.forEach(d=>{if(inNummer(m,d.t))d.t=rond(d.t+dt)});const x=l.find(y=>y.oud===m).m;x.t=rond(t);x.eerste=rond(x.eerste+dt)}
+  if(await herbouw(l,delen,schuif))meld(`${titel(m)} begint nu op ${klokTekst(t)}.`)}
 $("muziekerbij").onclick=()=>voegToeKnop(false);$("muziekanders").onclick=()=>voegToeKnop(true);
-$("muzieklaatste").onclick=async()=>{const m=nummers().at(-1),rest=nummers().slice(0,-1);stopGeluid();const naam=await mengGeluid([{geluid:audio,t:0,stop:m.t}],m.t);if(!naam)return;S.muziek={...S.muziek,naam,nummers:rest,delen:(S.muziek.delen||[]).filter(d=>d.t<m.t-.01)};await haalMuziek();bewaar();toonMuziek();meld(`${titel(m)} is weg. Je beelden staan er nog.`)};
 /* Zet stukken geluid in een nieuw bestand en geeft de naam. */
 async function mengGeluid(stukken,tot,uitfaden){if(tot>3600){meld("Samen is dit langer dan 60 minuten. Dat is te lang.",true);return null}
-  const c=new OfflineAudioContext(tot>1500?1:2,Math.ceil(tot*44100),44100);for(const p of stukken){const s=c.createBufferSource(),g=c.createGain();s.buffer=p.geluid;s.connect(g).connect(c.destination);if(p.stop!=null&&p.geluid.duration>p.stop){if(uitfaden){g.gain.setValueAtTime(1,Math.max(0,p.stop-1.5));g.gain.linearRampToValueAtTime(0,p.stop)}s.start(0);s.stop(p.stop)}else s.start(p.t)}
+  const c=new OfflineAudioContext(tot>1500?1:2,Math.ceil(tot*44100),44100);for(const p of stukken){const s=c.createBufferSource(),g=c.createGain();s.buffer=p.geluid;s.connect(g).connect(c.destination);if(p.lengte!=null){if(p.af){g.gain.setValueAtTime(1,Math.max(p.t,p.t+p.lengte-1.5));g.gain.linearRampToValueAtTime(0,p.t+p.lengte)}s.start(p.t,p.van,p.lengte)}else if(p.stop!=null&&p.geluid.duration>p.stop){if(uitfaden){g.gain.setValueAtTime(1,Math.max(0,p.stop-1.5));g.gain.linearRampToValueAtTime(0,p.stop)}s.start(0);s.stop(p.stop)}else s.start(p.t)}
   const w=maakWav(await c.startRendering()),d=new Date,nr=[d.getMonth()+1,d.getDate(),d.getHours(),d.getMinutes(),d.getSeconds(),d.getMilliseconds()].map(x=>String(x).padStart(2,"0")).join("");
   try{const r=await fetch(`/muziek/samen-${nr}.wav`,{method:"POST",headers:{"X-Sleutel":sleutel},body:w}),q=await r.json();if(!q.naam)throw 0;return q.naam}catch{meld("De muziek kon niet worden opgeslagen. Er is niets veranderd.",true);return null}}
 /* Voegt nummers toe achter de muziek die er al is. Geeft de nieuwe nummers, of null als het niet lukte. */
 async function voegMuziek(l,vervang){stopGeluid();if(vervang||!S.muziek||!audio){const oud=S.muziek,oudAudio=audio,oudPieken=pieken;if(!await laadMuziek(l[0])){S.muziek=oud;audio=oudAudio;pieken=oudPieken;klaarMuziek();return null}l=l.slice(1);if(!l.length){nummers();return nummers()}const eerst=nummers()[0],r=await voegMuziek(l);return[eerst,...(r||[])]}
   const oud=audio,oudPieken=pieken,lijst=[...nummers()],delen=[...(S.muziek.delen||[])],stukken=[{geluid:oud,t:0}],nieuw=[];let t=Math.max(oud.duration,0);const terug=()=>{audio=oud;pieken=oudPieken;klaarMuziek();return null};
-  for(const f of l){$("muzieknaam").textContent=`${f.name} laden...`;let a;try{a=await ladenVan(await f.arrayBuffer())}catch{meld(`${f.name} is niet te lezen. Er is niets veranderd.`,true);return terug()}const m={t:rond(t),naam:f.name,bpm:a.bpm,eerste:rond(t+a.eerste)};delen.push(...zoekDelen({bpm:a.bpm,eerste:a.eerste}).map(d=>({...d,t:rond(d.t+t)})));stukken.push({geluid:audio,t});nieuw.push(m);t+=audio.duration}
+  for(const f of l){$("muzieknaam").textContent=`${f.name} laden...`;let a;try{a=await ladenVan(await f.arrayBuffer())}catch{meld(`${f.name} is niet te lezen. Er is niets veranderd.`,true);return terug()}const m={t:rond(t),naam:f.name,bpm:a.bpm,eerste:rond(t+a.eerste),duur:rond(audio.duration)};delen.push(...zoekDelen({bpm:a.bpm,eerste:a.eerste}).map(d=>({...d,t:rond(d.t+t)})));stukken.push({geluid:audio,t});nieuw.push(m);t+=audio.duration}
   $("muzieknaam").textContent="Nummers samenvoegen...";const naam=await mengGeluid(stukken,t);if(!naam)return terug();
-  S.muziek={...S.muziek,naam,delen,nummers:[...lijst,...nieuw]};await haalMuziek();bewaar();$("zoompas").click();meld(`${nieuw.map(titel).join(" en ")} toegevoegd. ${nieuw.length>1?"Het eerste begint":"Het begint"} op ${klokTekst(nieuw[0].t)}.`);return nieuw}
+  audio=oud;wijzig(()=>S.muziek={...S.muziek,naam,delen,nummers:[...lijst,...nieuw]});await haalMuziek();bewaar();$("zoompas").click();meld(`${nieuw.map(titel).join(" en ")} toegevoegd. ${nieuw.length>1?"Het eerste begint":"Het begint"} op ${klokTekst(nieuw[0].t)}.`);return nieuw}
 async function laadMuziek(f){$("muzieknaam").textContent="Bezig met laden...";const b=await f.arrayBuffer();let a;try{a=await ladenVan(b.slice(0))}catch{$("muzieknaam").textContent="Dit bestand is niet te lezen";meld("De browser kan dit muziekbestand niet lezen. Is het een beveiligd of beschadigd bestand? Een gewone mp3, m4a of wav werkt.",true);return false}
   let naam=f.name;try{const r=await fetch("/muziek/"+encodeURIComponent(f.name),{method:"POST",headers:{"X-Sleutel":sleutel},body:b});naam=(await r.json()).naam||naam}catch{}
-  S.muziek={naam,bpm:a.bpm,eerste:a.eerste,nummers:[{t:0,naam:f.name,bpm:a.bpm,eerste:a.eerste}]};S.muziek.delen=zoekDelen();klaarMuziek();bewaar();return true}
+  S.muziek={naam,bpm:a.bpm,eerste:a.eerste,nummers:[{t:0,naam:f.name,bpm:a.bpm,eerste:a.eerste,duur:rond(audio.duration)}]};S.muziek.delen=zoekDelen();klaarMuziek();bewaar();return true}
 async function ladenVan(b){const c=new OfflineAudioContext(1,1,44100),buf=await c.decodeAudioData(b),kan=[];for(let i=0;i<buf.numberOfChannels;i++)kan.push(buf.getChannelData(i));const n=buf.length,mono=new Float32Array(n);for(const k of kan)for(let i=0;i<n;i++)mono[i]+=k[i]/kan.length;
   const m=ontleed(mono,buf.sampleRate);audio=buf;pieken=m.pieken;audio.sterkte=m.sterkte;return m}
 /*ONTLEED*/
@@ -3612,15 +3676,15 @@ function ontleed(x,sr){ // golfvorm (200/s), sterkte (10/s), tempo en eerste tel
 /*EINDE*/
 function klaarMuziek(){const m=S.muziek,ok=!!audio&&!!m;$("muzieknaam").textContent=ok?`${nummers().length>1?nummers().length+" nummers":titel(nummers()[0])} (${klokTekst(audio.duration,0)})`:"Nog geen muziek";for(const i of["automatisch","luister","songbpm","songtel","opmaat"])$(i).disabled=!ok;$("muziekweg").hidden=!m;if(ok)toonMaat();maakLengte()}
 let laadNr=0;async function haalMuziek(){const nr=++laadNr;audio=null;pieken=[];if(S.muziek){$("muzieknaam").textContent="Muziek laden...";try{const r=await fetch(`/muziek/${encodeURIComponent(S.muziek.naam)}`,{headers:{"X-Sleutel":sleutel}});if(!r.ok)throw 0;await ladenVan(await r.arrayBuffer());if(nr!=laadNr){audio=null;return}}catch{if(nr!=laadNr)return;meld("De muziek bij deze show is niet gevonden. Kies het nummer opnieuw.",true);S.muziek=null}}klaarMuziek()}
-$("muziekweg").onclick=()=>{laadNr++;stopGeluid();S.muziek=null;audio=null;klaarMuziek();bewaar()};
+$("muziekweg").onclick=()=>{laadNr++;stopGeluid();wijzig(()=>{S.muziek=null;audio=null});klaarMuziek()};
 function nieuweMaat(w){const m=lied(streep);Object.assign(m,w);if(m===nummers()[0])Object.assign(S.muziek,{bpm:m.bpm,eerste:m.eerste});document.activeElement?.blur();toonMaat();bewaar();tekenLijn()}
 $("songbpm").onchange=e=>{const v=+e.target.value;nieuweMaat(v>=40&&v<=220?{bpm:v}:{})};$("songtel").onchange=e=>{const v=+e.target.value;nieuweMaat(v>=0&&v<60?{eerste:rond(lied(streep).t+v)}:{})};
 function startGeluid(epoch,vanaf){stopBron();const c=maakCtx();const over=epoch-Date.now()/1000-(c.outputLatency||c.baseLatency||0)-vertraging();if(vanaf>=audio.duration)return;bron=c.createBufferSource();bron.buffer=audio;bron.connect(c.destination);if(over>=0)bron.start(c.currentTime+over,vanaf);else if(vanaf-over<audio.duration)bron.start(0,vanaf-over)}
-function stopBron(){if(bron){try{bron.stop()}catch{}bron=null}}function stopGeluid(){stopBron();luisterStart=null;geplandVoor=null}
+function stopBron(){if(bron){try{bron.stop()}catch{}bron=null}}function stopGeluid(){stopBron();luisterStart=null;geplandVoor=null;muziekStraks=false}
 $("luister").onclick=()=>{if(stand.loopt){meld("Er loopt al een show.",true);return}const e=Date.now()/1000+.25;startGeluid(e,streep);luisterStart=e-streep};
 const lopend=()=>{const n=Date.now()/1000;if(stand.show&&!losseShow){let t=n-stand.show.nul+stand.show.basis;if(stand.show.herhaal&&t>duur())t=stand.show.basis<0?t:(t-stand.show.seek)%stand.show.herhaal+stand.show.seek;return n>=stand.show.begin-.3?t:null}if(luisterStart!=null){const t=n-luisterStart;if(audio&&t<audio.duration)return Math.max(0,t);stopGeluid()}return null};
 async function speel(){if(!S.b.length){meld("Je show is nog leeg. Klik onderaan beelden aan.",true);return}stopGeluid();if(audio)maakCtx();const tot=audio?audio.duration:duur();let v=streep;if(v>Math.max(tot,duur())-.6)v=0;clearTimeout(bewaarklok);const a=await vraag("speel",{stappen:stappen(tot),vanaf:v,titel:"Show",herhalen:$("herhaalshow").checked,muziek:!!audio});bewaar();start(a)}
-function start(a){losseShow=false;stand.show=a.show;stand.loopt=true;meldVervallen(a);if(audio){geplandVoor=a.show.nul;startGeluid(a.show.begin,a.show.seek)}}
+function start(a){losseShow=false;stand.show=a.show;stand.loopt=true;meldVervallen(a);if(audio){geplandVoor=a.show.nul;if(a.show.begin-Date.now()/1000>90)muziekStraks=true;else startGeluid(a.show.begin,a.show.seek)}}
 $("speel").onclick=speel;$("stop").onclick=()=>{const t=lopend();if(t!=null)streep=Math.max(0,t);stopGeluid();if(stand.loopt)vraag("uit");stand.show=null;tekenLijn()};
 $("opmaat").onclick=async()=>{if(!S.b.length)return;if(nummers().length>1){wijzig(()=>{const l=[...S.b].sort((a,b)=>a.t-b.t),aan=$("vast").checked;$("vast").checked=true;const e=l.map(eind),n=l.map(b=>vastOp(b.t));for(let i=1;i<n.length;i++)if(n[i]<=n[i-1])n[i]=n[i-1]+60/lied(n[i-1]).bpm;l.forEach((b,i)=>{const vast=l[i+1]&&l[i+1].t-e[i]<.05;b.t=rond(n[i]);const z=vast?n[i+1]:Math.max(n[i]+.5,vastOp(e[i]));b.seconden=rond(l[i+1]?Math.min(z,n[i+1])-n[i]:z-n[i])});$("vast").checked=aan});return}const a=await vraag("op_maat",{stappen:stappen(),bpm:S.muziek.bpm,eerste:S.muziek.eerste});wijzig(()=>S.b=uitStappen(a.stappen))};
 $("automatisch").onclick=async()=>{const tk=S.b.filter(b=>b.karaoke);if(tk.length){if(!confirm("Je songtekst blijft staan. De lege stukken worden gevuld met figuren op de maat; andere blokken verdwijnen. Doorgaan?"))return;let n;wijzig(()=>{S.b=tk;n=vulLeeg(4)});meld(`${n} figuren toegevoegd tussen de tekst.`);return}if(S.b.length&&!confirm("Dit vervangt je huidige show. Met Ctrl+Z kun je terug. Doorgaan?"))return;const a={stappen:[]},alles=[];for(const m of nummers()){const slot=eindeLied(m),q=await vraag("automatisch",{naam:m.naam,sterkte:audio.sterkte.slice(Math.round(m.t*10),Math.round(slot*10)),bpm:m.bpm,eerste:rond(m.eerste-m.t)});a.stappen.push(...q.stappen);alles.push(...uitStappen(q.stappen).map(b=>({...b,t:rond(b.t+m.t),seconden:rond(Math.min(b.seconden,slot-m.t-b.t))})).filter(b=>b.seconden>=.5))}wijzig(()=>{S.b=alles;gekozen=new Set;streep=0});$("zoompas").click();meld(`Show van ${a.stappen.length} beelden gemaakt. Pas aan wat je wilt en druk op Speel.`)};
@@ -3653,8 +3717,21 @@ async function plakShow(naam,ervoor){if(S.vuil&&S.naam&&confirm(`Eerst je wijzig
   naWijziging();await haalMuziek();$("zoompas").click();meld(`${twee.naam} begint op ${klokTekst(bij)}. Sla het resultaat op onder een nieuwe naam.`)}
 $("openshow").onchange=e=>{const n=e.target.value;e.target.selectedIndex=0;e.target.blur();if(n)openShow(n)};$("beheer").onclick=()=>{toonShows();$("showdialog").showModal()};$("opslaan").onclick=()=>slaOp(S.naam);
 $("bewaarals").onclick=()=>slaOp();
-async function middernacht(oefenen){stopGeluid();if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(),feest:$("feest").checked,oefenen});start(a);if(oefenen==null)meld("De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.")}
-$("oefen15").onclick=()=>middernacht(-15);$("klaarzetten").onclick=()=>middernacht(null);
+/* Klaarzetten: de show begint vanzelf, zodat het gekozen punt precies op het gekozen moment valt. */
+let nulPunt=null;
+const nulBlokTijd=()=>S.b.find(b=>b.middernacht)?.t??nulPunt,datumVeld=d=>new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,19);
+function nulKijk(){const n=leesTijd($("nulop").value),d=new Date($("nultijd").value),l=Math.max(duur(),audio?audio.duration:0);let goed=n!=null&&$("nulop").value.trim()!=""&&!isNaN(d)&&n<=l&&S.b.length>0;
+  const nu=Date.now(),b=new Date(d-n*1000),dag=x=>x.toLocaleDateString(taalNu=="nl"?"nl-NL":"en-GB",{weekday:"long",day:"numeric",month:"long"}),uur=x=>x.toLocaleTimeString("nl-NL");
+  if(!S.b.length)$("nuluitleg").textContent="De show is nog leeg.";else if(!goed)$("nuluitleg").textContent=n>l?"Het punt 0:00 ligt buiten je show.":"Vul in waar 0:00 op de tijdlijn valt.";else if(d<=nu){goed=false;$("nuluitleg").textContent="Dat moment is al voorbij. Kies een latere tijd."}
+  else $("nuluitleg").textContent=b<nu?`De show had al moeten beginnen en springt meteen naar het goede punt. 0:00 is op ${dag(d)} om ${uur(d)}.`:`De show begint ${dag(b)} om ${uur(b)}, ${klokTekst(n,0)} voor 0:00.`;
+  const x=goed&&S.b.find(b=>b.t<=n+.05&&eind(b)>n+.05);$("nulbeeld").textContent=goed?x?`Op 0:00 zie je: ${tr(naamVan(x))}`:"Op 0:00 is het donker.":"";$("nulstart").disabled=!goed;return goed?n:null}
+$("klaarzetten").onclick=()=>{const t=nulBlokTijd(),nu=new Date;$("nulop").value=t==null?"":klokTekst(t);if(!$("nultijd").value||new Date($("nultijd").value)<=nu)$("nultijd").value=datumVeld(new Date(nu.getFullYear()+1,0,1));nulKijk();$("nuldialoog").showModal()};
+$("nulop").oninput=$("nultijd").oninput=nulKijk;$("nulstreep").onclick=()=>{$("nulop").value=klokTekst(streep);nulKijk()};$("nultien").onclick=()=>{$("nulop").value="10:00.0";nulKijk()};
+$("nulstart").onclick=async()=>{const n=nulKijk();if(n==null)return;nulPunt=n;const b=S.b.find(b=>Math.abs(b.t-n)<.06);if(b&&!b.middernacht)wijzig(()=>{S.b.forEach(x=>delete x.middernacht);b.middernacht=true});await middernacht(null,b?b.t:n);$("nuldialoog").close()};
+async function middernacht(oefenen,nul=nulBlokTijd()){stopGeluid();if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(audio?audio.duration:0),feest:$("feest").checked,oefenen,nul,tijd:new Date($("nultijd").value)/1000});a.show.klaar=oefenen==null;start(a);if(oefenen==null)meld("De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.")}
+$("oefen15").onclick=()=>middernacht(-15);
+/* Muziek pas vlak voor het begin inplannen: de geluidsklok loopt over uren niet precies gelijk met de computerklok. */
+setInterval(()=>{const s=stand.show;if(muziekStraks&&s&&s.begin-Date.now()/1000<90){muziekStraks=false;startGeluid(s.begin,s.seek)}},1000);
 
 /* ---- instellen ---- */
 let formaatklok,formaatVast=0;const toonFormaat=v=>{document.querySelectorAll(".formaat").forEach(e=>e.value=v);document.querySelectorAll(".formaattekst").forEach(e=>e.textContent=v)};
@@ -3665,7 +3742,7 @@ let klaar=false;$("afsluiten").onclick=async()=>{klaar=true;stopGeluid();await v
 addEventListener("pagehide",()=>{if(!klaar)navigator.sendBeacon("/dicht?s="+encodeURIComponent(sleutel),"{}")});
 
 /* ---- toetsen ---- */
-addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!["range","checkbox"].includes(e.target.type);if(e.ctrlKey&&e.key.toLowerCase()=="s"){e.preventDefault();if(tab=="show"&&!document.querySelector("dialog[open]")&&!e.repeat)slaOp(e.shiftKey?null:S.naam);return}if($("showdialog").open||$("muziekdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}return}if($("naamdialoog").open)return;if($("songdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}if(tikregels){if(e.key==" "||e.key=="Enter"){if(!e.repeat)tikRegel();e.preventDefault()}else if(e.key=="Backspace"){tikTerug();e.preventDefault()}}return}if($("camdialoog").open){if(e.key=="Escape"){camloopt=false;vraag("uit")}return}
+addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!["range","checkbox"].includes(e.target.type);if(e.ctrlKey&&e.key.toLowerCase()=="s"){e.preventDefault();if(tab=="show"&&!document.querySelector("dialog[open]")&&!e.repeat)slaOp(e.shiftKey?null:S.naam);return}if($("nuldialoog").open||$("showdialog").open||$("muziekdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}return}if($("naamdialoog").open)return;if($("songdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}if(tikregels){if(e.key==" "||e.key=="Enter"){if(!e.repeat)tikRegel();e.preventDefault()}else if(e.key=="Backspace"){tikTerug();e.preventDefault()}}return}if($("camdialoog").open){if(e.key=="Escape"){camloopt=false;vraag("uit")}return}
   if(e.key=="Escape"){stopGeluid();vraag("uit");e.preventDefault();return}
   if(tab=="tekst"&&e.ctrlKey&&e.key=="Enter"){toonTekst(false);return}if(typt)return;if(e.target.type=="range"&&e.key.startsWith("Arrow"))return;
   if(e.ctrlKey&&e.key.toLowerCase()=="z"){if(tab=="tekenen")e.shiftKey?volgende():vorige();if(tab=="show")herstelShow(e.shiftKey);e.preventDefault();return}if(e.ctrlKey&&tab=="show"&&!e.altKey){const f={x:knipUit,c:kopieer,v:()=>plak(),d:dupliceer,y:()=>herstelShow(true),a:()=>{gekozen=new Set(S.b);toonBlok()}}[e.key.toLowerCase()];if(f){f();e.preventDefault()}return}if(e.ctrlKey&&tab=="tekenen"&&/^[yd]$/i.test(e.key)){e.key.toLowerCase()=="y"?volgende():dubbel();e.preventDefault();return}if(e.ctrlKey||e.altKey||e.metaKey)return;
@@ -3679,7 +3756,7 @@ addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.tar
   if(tab=="show"){if(e.key==" "){lopend()!=null?$("stop").click():speel();e.preventDefault()}if((e.key=="Delete"||e.key=="Backspace")&&gekozen.size){wisBlokken();e.preventDefault()}if(e.key=="ArrowLeft"||e.key=="ArrowRight"){zetStreep(streep+(e.key=="ArrowLeft"?-1:1)*(e.shiftKey?5:1));zorgZichtbaar(streep);e.preventDefault()}}});
 
 /* ---- stand volgen ---- */
-let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const r=await fetch("/stand",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;stand=n;toonLaser(n);$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
+let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const r=await fetch("/stand",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
     if(n.formaat&&Date.now()>formaatVast)toonFormaat(n.formaat);
     const w=n.show&&n.show.begin-Date.now()/1000;$("klaartekst").textContent=w>10?`Begint over ${w>3600?Math.floor(w/3600)+" uur en ":""}${Math.floor(w%3600/60)} min ${Math.floor(w%60)} sec.`:""}
   catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}setTimeout(volg,300)}
@@ -3689,7 +3766,7 @@ document.addEventListener("change",e=>{if(e.target.type=="range"||e.target.type=
 addEventListener("resize",()=>{tekenVlak();tekenPad();maakLengte();hertekenStraks()});
 (async()=>{D=await vraag("start");taal(D.taal,false);S=D.show;S.b=uitStappen(S.stappen);L=D.live;kleurknoppen($("livekleur"),["eigen",...D.kleuren],L.kleur,k=>{L.kleur=k;liveAnders()});kleurknoppen($("tekstkleur"),[...D.kleuren,"regenboog"],"geel",()=>{for(const k in kaarten)delete kaarten[k].kleur;tekstAnders()});kleurknoppen($("penkleur"),D.kleuren,"groen",k=>{if(vw[kies]){onthoud();vw[kies].forEach(l=>l[0]=KNR[k]);tekenVlak()}if(pal=="lucide")vulPalet()});
   kleurknoppen($("kaartkleur"),D.kleuren,"geel",k=>kaartAnders({kleur:k}));for(const i of["tekstbeweging","tekenbeweging","kaartbeweging","blokbeweging"])$(i).replaceChildren(...D.bewegingen.map(n=>{const o=document.createElement("option");o.value=n;o.textContent=n;return o}));
-  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3,4,5].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();zetSlot(true);ga("instellen");haalLucide().catch(()=>{});await haalMuziek();volg();lus()})();
+  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3,4,5].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();ga("instellen");haalLucide().catch(()=>{});await haalMuziek();volg();lus()})();
 </script></body></html>
 '''
 
