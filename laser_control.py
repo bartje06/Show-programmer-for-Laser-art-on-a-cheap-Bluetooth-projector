@@ -927,6 +927,112 @@ def rainbow_steps():
     return ready + ring + [s for s in pattern_steps() if s["naam"] == "regenboogtunnel"]
 
 
+# Emoji uit Lucide: naam -> (naam daar, kleur per lijn; de laatste kleur geldt ook voor de rest).
+LUCIDE_EMOJI = {
+    "duim omhoog": ("thumbs-up", "yc"), "duim omlaag": ("thumbs-down", "yc"), "hand omhoog": ("hand", "y"),
+    "rockhand": ("hand-metal", "y"), "hart in de hand": ("hand-heart", "yryy"), "spierballen": ("biceps-flexed", "y"),
+    "handdruk": ("handshake", "yycc"), "wijzende vinger": ("pointer", "y"),
+    "gebroken hart": ("heart-crack", "wr"), "glinstering": ("sparkles", "ywwc"), "vlam": ("flame", "r"),
+    "kroon": ("crown", "yp"), "diamant": ("gem", "bcw"), "feestknaller": ("party-popper", "rgcpbprccy"),
+    "ballon": ("balloon", "wwr"), "beker": ("trophy", "yywcyy"), "medaille": ("medal", "rrrcyw"),
+    "raket": ("rocket", "rycr"), "bom": ("bomb", "wyr"), "wekker": ("alarm-clock", "ryccww"),
+    "bier": ("beer", "yyywy"), "wijn": ("wine", "wrww"), "cocktail": ("martini", "cgg"), "koffie": ("coffee", "wwyw"),
+    "frisdrank": ("cup-soda", "rwcr"), "pizza": ("pizza", "rgrry"), "hamburger": ("hamburger", "ryyg"),
+    "popcorn": ("popcorn", "yrrr"), "donut": ("donut", "py"), "ijsje": ("ice-cream-cone", "ypp"),
+    "gebakken ei": ("egg-fried", "yw"), "kippenpoot": ("drumstick", "yw"), "snoepje": ("candy", "wwpcp"),
+    "lolly": ("lollipop", "pwc"), "banaan": ("banana", "y"), "appel": ("apple", "gr"), "wortel": ("carrot", "rgr"),
+    "kat": ("cat", "yggr"), "hond": ("dog", "rwycy"), "konijn": ("rabbit", "wcwwp"), "beer": ("panda", "rw"),
+    "vis": ("fish", "cwcbbb"), "vogel": ("bird", "wcyyyr"), "schildpad": ("turtle", "ggyg"), "slak": ("snail", "ryccc"),
+    "eekhoorn": ("squirrel", "ryyr"), "pootafdruk": ("paw-print", "pppw"), "spook": ("ghost", "ccw"), "robot": ("bot", "rcwwgg"),
+    "roos": ("rose", "rrggr"), "klavertje vier": ("clover", "gg"), "palmboom": ("tree-palm", "gggy"), "maan": ("moon", "y"),
+    "paraplu": ("umbrella", "wyp"), "auto": ("car", "rwrw"), "vliegtuig": ("plane", "c"), "gitaar": ("guitar", "wywr"),
+    "microfoon": ("mic", "wcw"), "spelcomputer": ("gamepad-2", "wwrgb"), "dobbelstenen": ("dices", "ryyrcc"),
+    "volleybal": ("volleyball", "ybrbyw"), "camera": ("camera", "wc"), "gloeilamp": ("lightbulb", "yww"),
+    "toneelmaskers": ("drama", "cycccccp"),
+}
+
+
+def emoji_steps():
+    """Gezichtjes uit losse ogen, monden en extra's, en gekleurde voorwerpen uit Lucide."""
+    dots = [left_eye(), right_eye()]
+    happy = [("cyaan", arc(s * 35, 18, 16, 18, 180, 0, 6)) for s in (-1, 1)]
+    closed = [("cyaan", arc(s * 35, 32, 16, 14, 180, 360, 6)) for s in (-1, 1)]
+    crosses = [("cyaan", [(s * 35 + a * 14, 42), (s * 35 - a * 14, 14)]) for s in (-1, 1) for a in (-1, 1)]
+    wide = [("cyaan", arc(s * 35, 30, 15, 18, 0, 360, 10)) for s in (-1, 1)]
+    angry = [("rood", [(s * 58, 52), (s * 15, 34)]) for s in (-1, 1)] + [("cyaan", [(s * 35, 30), (s * 35, 10)]) for s in (-1, 1)]
+    worried = [("cyaan", [(s * 58, 38), (s * 18, 54)]) for s in (-1, 1)] + [("cyaan", [(s * 35, 32), (s * 35, 12)]) for s in (-1, 1)]
+    starry = [("wit", star(s * 36, 28, 24, 10)) for s in (-1, 1)]
+    rolled = [("cyaan", arc(s * 35, 30, 17, 17, 0, 360, 10)) for s in (-1, 1)] + [("wit", [(s * 35 - 5, 43), (s * 35 + 5, 43)]) for s in (-1, 1)]
+    grin = ("rood", [*arc(0, -8, 58, 58, 180, 360, 14), (-58, -8)])
+    small = ("rood", arc(0, -15, 32, 25, 200, 340, 8))
+    flat = ("rood", [(-35, -42), (35, -42)])
+    sad = ("rood", arc(0, -65, 45, 32, 160, 20, 10))
+    ooh = ("rood", arc(0, -42, 18, 22, 0, 360, 12))
+    teeth = [("wit", [(-50, -18), (50, -18), (44, -52), (-44, -52), (-50, -18)]), ("wit", [(-47, -35), (47, -35)])]
+    wobble = ("rood", [(-45 + 15 * i, -38 if i % 2 else -50) for i in range(7)])
+    smirk = ("rood", [(-20, -45), (10, -45), (40, -28)])
+    kiss = ("rood", [(-5, -22), (14, -31), (-3, -40), (14, -49), (-5, -58)])
+    tongue = ("paars", [(-14, -58), *arc(0, -66, 14, 22, 180, 360, 6), (14, -58)])
+
+    def tear(x, y, size=1.0):
+        return ("blauw", [(x, y + 24 * size), (x - 10 * size, y), (x, y - 10 * size), (x + 10 * size, y), (x, y + 24 * size)])
+
+    def small_face(*parts):
+        """Iets kleiner en lager, met ruimte voor iets op het hoofd."""
+        return [(c, [(x * 0.8, y * 0.8 - 20) for x, y in line]) for c, line in face(*parts)]
+    hat = [("paars", [(-38, 50), (0, 112), (38, 50)]), ("cyaan", [(-20, 78), (24, 74)]), ("wit", arc(0, 112, 7, 7, 0, 360, 6))]
+    zed = [("wit", [(x, y + s), (x + s, y + s), (x, y), (x + s, y)]) for x, y, s in ((55, 62, 22), (84, 88, 16))]
+    faces = {
+        "blij": face(*happy, SMILE), "smiley": ICONS["smiley"], "lachen": ICONS["lachen"], "knipoog": ICONS["knipoog"],
+        "huilen van het lachen": face(*happy, grin, tear(-74, 0), tear(74, 0)), "verliefd": ICONS["verliefd"],
+        "sterretjes in de ogen": face(*starry, grin), "zoentje": face(left_eye(), ("cyaan", [(20, 30), (52, 30)]), kiss, ("rood", heart_shape(52, -32, 17))),
+        "cool": ICONS["cool"], "tong uit": ICONS["tong uit"],
+        "gek doen": face(("cyaan", arc(-35, 30, 20, 22, 0, 360, 12)), ("cyaan", [(20, 30), (52, 30)]), SMILE, tongue),
+        "feestneus": small_face(*happy, grin) + hat, "engeltje": small_face(*closed, SMILE) + [("cyaan", arc(0, 88, 48, 13, 0, 360, 18))],
+        "duiveltje": [("paars", line) if c == "geel" else (c, line) for c, line in small_face(*angry, SMILE)]
+                     + [("rood", [(s * 28, 50), (s * 62, 92), (s * 58, 30)]) for s in (-1, 1)],
+        "nerd": face(*[("wit", arc(s * 36, 28, 27, 25, 0, 360, 14)) for s in (-1, 1)], ("wit", [(-9, 28), (9, 28)]),
+                     *[("cyaan", [(s * 36, 36), (s * 36, 20)]) for s in (-1, 1)], SMILE, ("wit", [(-10, -54), (-10, -68), (10, -68), (10, -54)])),
+        "blozen": face(*closed, small, *[("paars", [(s * 62 - 8, -8), (s * 62 + 2, 6)]) for s in (-1, 1)],
+                       *[("paars", [(s * 62 + 4, -8), (s * 62 + 14, 6)]) for s in (-1, 1)]),
+        "grijns": face(*dots, *teeth), "ondeugend": face(*[("cyaan", [(s * 35 - 16, 34), (s * 35 + 16, 34), (s * 35 + 6, 20)]) for s in (-1, 1)], smirk),
+        "neutraal": face(*dots, flat), "ogen rollen": face(*rolled, flat),
+        "nadenken": face(("cyaan", [(-52, 52), (-20, 60)]), *dots, smirk, ("wit", [(-30, -98), (-38, -62), (-8, -60), (-24, -72), (-6, -98)])),
+        "stil": face(*dots, ("wit", [(-45, -40), (45, -40)]), *[("wit", [(x, -30), (x, -50)]) for x in (-30, -10, 10, 30)]),
+        "slapen": face(*closed, ooh) + zed, "verdrietig": ICONS["verdrietig"],
+        "traan": face(*worried, sad, tear(-38, -22)),
+        "huilen": face(*closed, ("rood", [*arc(0, -62, 38, 34, 180, 0, 10), (-38, -62)]),
+                       *[("blauw", [(s * x, 14), (s * x, -62 if x < 40 else -48)]) for s in (-1, 1) for x in (28, 46)]),
+        "bang": face(*worried, wobble), "verbaasd": ICONS["verbaasd"], "schrikken": face(*wide, ("rood", arc(0, -46, 24, 34, 0, 360, 14))),
+        "boos": [("rood", line) if c == "geel" else ("geel", line) if c == "rood" else (c, line) for c, line in face(*angry, sad)],
+        "ontploft hoofd": [("geel", arc(0, -15, 82, 78, 160, 380, 22)), *[(c, [(x, y - 15) for x, y in p]) for c, p in (*wide, ooh)],
+                           *rays(0, 25, 42, 78, ("rood", "geel", "wit"), 12)[1:6]],
+        "misselijk": [("groen", line) if c == "geel" else (c, line) for c, line in face(*closed, wobble)],
+        "koud": [("cyaan", line) if c == "geel" else ("wit", line) if c == "cyaan" else (c, line) for c, line in face(*dots, *teeth)],
+        "warm": [("rood", line) if c == "geel" else ("geel", line) if c == "rood" else (c, line) for c, line in face(*worried, ooh, tear(-66, 30), tear(68, -5))],
+        "duizelig": face(*crosses, ooh), "opgelucht": face(*closed, small, tear(70, 40)),
+        "clown": face(*dots, grin, ("rood", arc(0, 5, 15, 15, 0, 360, 10)), *[("blauw", arc(s * 88, 50, 24, 24, 0, 360, 10)) for s in (-1, 1)]),
+        "doodshoofd": ICONS["doodshoofd"], "hart": ICONS["hart"],
+        "twee harten": [("paars", heart_shape(-28, -18, 62)), ("rood", heart_shape(56, 52, 36))],
+        "hart met pijl": [("rood", heart_shape(0, 8, 80)), ("wit", [(-95, -60), (-48, -30)]), ("wit", [(38, 25), (95, 62), (78, 66)]),
+                          ("wit", [(95, 62), (92, 44)])],
+        "ster": ICONS["ster"], "honderd": [("rood", line) for line in ([(-78, 35), (-60, 55), (-60, -25)], arc(-14, 15, 24, 40, 0, 360, 16),
+                                           arc(48, 15, 24, 40, 0, 360, 16), [(-75, -48), (75, -40)], [(-55, -70), (60, -62)])],
+        "proost": ICONS["proost"], "taart": ICONS["taart"], "cadeau": ICONS["cadeau"], "vuurwerk": ICONS["vuurwerk"],
+        "muzieknoot": ICONS["muzieknoot"], "zon": ICONS["zon"], "sneeuwvlok": ICONS["sneeuwvlok"], "kerstboom": ICONS["kerstboom"],
+        "bliksem": ICONS["bliksem"],
+    }
+    result = [icon_step(name, shapes) for name, shapes in faces.items()]
+    lucide = {row[0]: row[2] for row in read_json(ROOT / "lucide_iconen.json", {}).get("iconen", [])}
+    letters = {"r": "rood", "g": "groen", "b": "blauw", "y": "geel", "c": "cyaan", "p": "paars", "w": "wit"}
+    for name, (source, colors) in LUCIDE_EMOJI.items():
+        if source in lucide:
+            strokes = [(COLORS[letters[colors[min(i, len(colors) - 1)]]], [(line[j], line[j + 1]) for j in range(0, len(line), 2)])
+                       for i, line in enumerate(lucide[source])]
+            result.append({"soort": "tekening", "naam": name, "punten": drawing_points(strokes), "kanalen": {}, "seconden": 5})
+    return result
+
+
 def preset_steps():
     """Naam -> reeks beelden die samen een klein verhaaltje vormen."""
     def move(shapes, zoom=3.0, dx=0, dy=0):
@@ -940,6 +1046,7 @@ def preset_steps():
         return [step(f"{name} {i}", seconds, shapes, **(more[0] if more else {}))
                 for i, (seconds, shapes, *more) in enumerate(parts, 1)]
     feast = {s["naam"]: s for s in feast_steps()}
+    emoji = {s["naam"]: s for s in emoji_steps()}
 
     def mix(*names):
         return [{**feast[n], "seconden": 4} for n in names]
@@ -1028,6 +1135,8 @@ def preset_steps():
         "Vuurwerkshow": [{**s, "seconden": 4} for s in pick],
         "Feestmix rustig": mix("zwevende spiraal", "draaiend hart", "kantelende spiraal", "tuimelbloem", "bogen"),
         "Feestmix snel": mix("wilde draaikolk", "ventilator", "ninjaster", "propeller", "zaagblad"),
+        "Emoji-parade": [{**emoji[n], "seconden": 1.8} for n in (
+            "blij", "huilen van het lachen", "verliefd", "cool", "feestneus", "duim omhoog", "bier", "hart")],
         "Wervelwinden": mix("dust devil", "paarse wervelwind", "gekleurde wervelwind", "draaikolk"),
     }
 
@@ -1054,7 +1163,7 @@ def make_pages():
     slow = {"dust_devil", "serpent", "liquid_sky", "stampede", "flock", "night_hunt"}
     return {"Laseranimaties": [effect_step("animaties", n) for n in range(1, EFFECTS_PER_FAMILY + 1)],
             "Laserlijnen": [effect_step("lijnen", n) for n in range(1, EFFECTS_PER_FAMILY + 1)],
-            "Feest": feast_steps(), "Regenboog": rainbow_steps(),
+            "Feest": feast_steps(), "Emoji": emoji_steps(), "Regenboog": rainbow_steps(),
             "Disco boven": disco_moving() + disco_steps(), "Patronen": pattern_steps(),
             "Meer patronen": library_steps(), "Icoontjes": list(icon_page.values()) + more_icons,
             "Vormen": [icon_step(name, shapes) for name, shapes in SHAPES.items()],
@@ -2724,7 +2833,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor 0:00...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 27 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 28 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -3476,6 +3585,79 @@ sterren 1|stars 1
 sterren 2|stars 2
 sterren 3|stars 3
 sterren 4|stars 4
+Emoji-parade|Emoji parade
+Gezichtjes, handen, feest, eten en dieren. Rechtsklik op een emoji om hem in Mijn raster te zetten.|Faces, hands, party, food and animals. Right-click an emoji to put it in My grid.
+blij|happy
+huilen van het lachen|tears of joy
+sterretjes in de ogen|star-struck
+zoentje|kiss
+gek doen|zany
+feestneus|partying
+engeltje|angel
+duiveltje|devil
+blozen|blushing
+grijns|grin
+ondeugend|smirk
+neutraal|neutral
+ogen rollen|eye roll
+nadenken|thinking
+stil|zipped lips
+traan|tear
+huilen|crying
+bang|scared
+schrikken|screaming
+boos|angry
+ontploft hoofd|mind blown
+misselijk|sick
+koud|cold
+warm|hot
+opgelucht|relieved
+twee harten|two hearts
+honderd|hundred
+duim omhoog|thumbs up
+duim omlaag|thumbs down
+hand omhoog|raised hand
+rockhand|rock hand
+hart in de hand|heart in hand
+spierballen|muscles
+wijzende vinger|pointing finger
+gebroken hart|broken heart
+glinstering|sparkles
+feestknaller|party popper
+beker|trophy
+medaille|medal
+raket|rocket
+bom|bomb
+bier|beer mug
+wijn|wine
+koffie|coffee
+frisdrank|soft drink
+ijsje|ice cream
+gebakken ei|fried egg
+kippenpoot|drumstick
+snoepje|candy
+lolly|lollipop
+banaan|banana
+appel|apple
+wortel|carrot
+kat|cat
+hond|dog
+konijn|rabbit
+beer|bear
+vis|fish
+vogel|bird
+schildpad|turtle
+slak|snail
+eekhoorn|squirrel
+pootafdruk|paw print
+roos|rose
+klavertje vier|four-leaf clover
+paraplu|umbrella
+gitaar|guitar
+dobbelstenen|dice
+volleybal|volleyball
+gloeilamp|light bulb
+toneelmaskers|theatre masks
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -3599,7 +3781,7 @@ $("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscree
 function kleurknoppen(el,namen,start,cb){el.replaceChildren(...namen.map(n=>{const b=document.createElement("button");b.title=n;b.setAttribute("aria-label",n);if(KLEUR[n])b.style.background=KLEUR[n];else{b.className="woord";b.textContent=n}b.dataset.k=n;b.onclick=()=>{el.waarde=n;el.toon();cb&&cb(n)};return b}));el.waarde=start;el.toon=()=>[...el.children].forEach(b=>b.classList.toggle("aan",b.dataset.k==el.waarde));el.toon()}
 
 /* ---- live ---- */
-const UITLEG={"Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Regenboog":"Een boog die groeit, klopt of golft. Bij je show staat onder Extra ook een reeks waarin de kleuren er een voor een bij komen.","Extra":"Kant-en-klare reeksjes: een klik zet alle beelden achter elkaar in je show.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
+const UITLEG={"Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Emoji":"Gezichtjes, handen, feest, eten en dieren. Rechtsklik op een emoji om hem in Mijn raster te zetten.","Regenboog":"Een boog die groeit, klopt of golft. Bij je show staat onder Extra ook een reeks waarin de kleuren er een voor een bij komen.","Extra":"Kant-en-klare reeksjes: een klik zet alle beelden achter elkaar in je show.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
 window.paginaNu=()=>pagina;const paginas=()=>[...Object.keys(D.paginas),"Mijn raster"], inhoud=n=>n=="Mijn raster"?D.raster:D.paginas[n];
 function vulLive(){$("paginas").replaceChildren(...paginas().map(n=>{const b=document.createElement("button");b.textContent=n;b.classList.toggle("aan",n==pagina);b.onclick=()=>{pagina=n;actief=-1;vulLive();b.blur()};return b}));
   $("paginauitleg").textContent=UITLEG[pagina]||"Klik een beeld aan, druk op de toets in het vakje of loop erdoor met de pijltjes.";$("viavak").hidden=pagina!="Snelle reeksen";
