@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+# Your own data: shows, music, names, photos, laser address
+eigen_*
+shows_eigen/
+tijdelijk.svg
+*.kapot.json
+*.tijdelijk
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.lrc
+# Optional extra previews
+lightelf_laser/

@@ -1,0 +1,3698 @@
+"""Laser Control: a show programmer for LightElf TD5322A Bluetooth laser projectors.
+
+Start it from this folder with start.bat, or:  python laser_control.py
+The window opens in Edge or Chrome. Everything stays on this computer.
+Code comments are in Dutch; the interface is in English and Dutch.
+
+MIT License, see LICENSE. Built on github.com/amirldn/lightelf-td5322a-ble-laser-projector.
+"""
+import argparse
+import asyncio
+import base64
+import ctypes
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import lru_cache
+from itertools import combinations
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from bleak import BleakScanner
+from bleak.exc import BleakError
+
+from lightelf import art, show
+from lightelf.calibration import settings_with
+from lightelf.client import LaserClient
+from lightelf.hershey import load_font, render_text_segments
+from lightelf.native import EFFECTS_PER_FAMILY, effect_commands
+from lightelf.program import MAX_SCENES, Scene, addressable, enter_command, scenes_command
+from lightelf.protocol import point_play_command, mode_command, parse_device_state, power_command
+from shows import choreo, icons
+
+DEVICE_NAME = "TD5322A"  # begin van de bluetooth-naam van de laser
+MAX_POINTS = 160       # meer punten per tekening geeft vervorming
+MAX_SCROLL_BYTES = 600  # langere scrolltekst bleef op de laser leeg
+ROOT = Path(__file__).resolve().parent
+OWN_SHOW = ROOT / "eigen_show.json"
+OWN_GRID = ROOT / "eigen_raster.json"
+LASER_FILE = ROOT / "eigen_laser.json"       # het adres van de laser, na de eerste keer zoeken
+DATA_FILE = ROOT / "figures.json"            # figuren en aftelshow uit het project van amirldn, kant en klaar
+ON = power_command(True, cmd_new_type=False)
+OFF = power_command(False, cmd_new_type=False)
+
+COLORS = {"rood": 1, "groen": 2, "blauw": 3, "geel": 4, "cyaan": 5, "paars": 6, "wit": 7}
+FAMILIES = {"lijnen": "line", "animaties": "animation", "kerst": "christmas", "outdoor": "outdoor"}
+FIGURES = {"lijnen": "lines", "cirkels en spiralen": "arcs", "grote stippen": "bright_dots", "stippen": "dots",
+           "kerst": "christmas", "animaties 1": "animation_a", "animaties 2": "animation_b"}
+# Beweging die de laser zelf uitvoert: {kanaal: waarde}
+MOTIONS = {"geen": {}, "draaien": {6: 150}, "munt": {8: 190}, "kantelen": {7: 190}, "zoomen": {7: 170, 8: 170},
+           "golven": {11: 120}}
+EFFECT_MODES = {2, 3, 4, 5, 6, 7}            # alles wat de laser zelf laat bewegen
+STROBES = {"strobe_cuts", "crackle"}       # niet in de feestshow: snel geflits
+
+
+# ---------------------------------------------------------------- commando's
+
+def select(mode, speed=50, **extra):
+    return mode_command(mode=mode, color=9, size_percent=100, speed_percent=speed, distance_percent=50, **extra)
+
+
+def clean_text(message):
+    """Haalt accenten weg en weigert tekens die het laserlettertype niet kent."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", message.strip()) if not unicodedata.combining(c))
+    if not plain:
+        raise ValueError("Typ eerst een tekst.")
+    bad = sorted({c for c in plain if not " " <= c <= "~"})
+    if bad:
+        raise ValueError("Deze tekens kan de laser niet tekenen: " + " ".join(bad))
+    return plain
+
+
+def motion_values(name):
+    values = [0] * 13
+    for index, value in MOTIONS[name].items():
+        values[index] = value
+    return values
+
+
+def text_layout(text, height):
+    """Verdeelt een tekst over 1 tot 3 regels, zo dat de letters zo groot mogelijk worden: (hoogte, regels)."""
+    words = clean_text(text).split()
+    best = None
+    for count in range(1, min(3, len(words)) + 1):
+        for cuts in combinations(range(1, len(words)), count - 1):
+            edges = [0, *cuts, len(words)]
+            lines = [" ".join(words[a:b]) for a, b in zip(edges, edges[1:])]
+            width = max(abs(p[0]) for line in lines for s in render_text_segments(line, "Futural", height=100)
+                        for p in s) / 100
+            size = min(height, art.PROJECTOR_LIMIT / width, 2 * art.PROJECTOR_LIMIT / (1 + 1.5 * (count - 1)))
+            if best is None or size > best[0] * 1.05:
+                best = size, lines
+    return best
+
+
+def text_points(text, color, height, budget=MAX_POINTS, thin=False, coarse=False, count_only=False):
+    if color == "regenboog":
+        raise ValueError("Regenboog werkt alleen bij Scrollen.")
+    size, lines = text_layout(text, height)
+    strokes = []
+    for index, line in enumerate(lines):
+        middle = ((len(lines) - 1) / 2 - index) * 1.5 * size
+        strokes += [[[x, y + middle] for x, y in simplify(s, size * (0.06 if coarse else 0.025))] for s in render_text_segments(line, "Futural", height=size)]
+    # Netjes in het midden, en kleiner als staartletters (g, p) anders buiten beeld vallen.
+    xs, ys = [x for s in strokes for x, _ in s], [y for s in strokes for _, y in s]
+    middle_x, middle_y = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    half = max(max(xs) - middle_x, max(ys) - middle_y, 1)
+    shrink = min(1, (art.PROJECTOR_LIMIT - 2) / half)
+    strokes = [[[(x - middle_x) * shrink, (y - middle_y) * shrink] for x, y in s] for s in strokes]
+    for steps in (2,) if count_only else (6, 5, 4, 3, 2):
+        points = art.to_points(strokes, COLORS[color], steps=steps, budget=100_000)
+        if len(points) <= budget or count_only:
+            return points
+    if thin:
+        return art.fit_point_budget(points, budget)
+    raise ValueError("Deze tekst is te lang voor een beeld.")
+
+
+def fits_card(text, height):
+    alone = " " not in text                 # een los woord mag kleiner, liever dan het af te breken
+    if text_layout(text, height)[0] < min(55 if alone else 100, height):
+        return False
+    try:
+        text_points(text, "wit", height, budget=MAX_POINTS if alone else 130)
+        return True
+    except ValueError:
+        return False
+
+
+def scroll_a0(text, color):
+    return build_scroll_a0(text, "Futural", 18.0, 5, None if color == "regenboog" else COLORS[color],
+                           text_stop_time=True, text_decimal_time=True)
+
+
+def split_text(message, fits):
+    """Knipt tekst in stukken die passen. Elke nieuwe regel in het tekstvak begint een nieuw beeld."""
+    pieces = []
+    for line in message.splitlines():
+        current = ""
+        for word in clean_text(line).split() if line.strip() else []:
+            if current and fits(f"{current} {word}"):
+                current = f"{current} {word}"
+                continue
+            if current:
+                pieces.append(current)
+            while len(word) > 1 and not fits(word):       # een heel lang woord afbreken
+                cut = next((n for n in range(len(word) - 1, 1, -1) if fits(word[:n] + "-")), 1)
+                pieces.append(word[:cut] + "-")
+                word = word[cut:]
+            current = word
+        if current:
+            pieces.append(current)
+    if not pieces:
+        raise ValueError("Typ eerst een tekst.")
+    return pieces
+
+
+def scroll_commands(text, color, speed):
+    text_mode = select(4, speed=speed, run_direction=255, arb_play=True)
+    return [text_mode, scroll_a0(clean_text(text), color), text_mode]
+
+
+def group_commands(family, speed, music):
+    """Laat de laser zelf door een hele groep effecten lopen."""
+    mode = {"lijnen": 2, "animaties": 3, "kerst": 5, "outdoor": 6}[family]
+    return [select(mode, speed=speed, playback="sound" if music else "auto", sound_percent=50)]
+
+
+def simplify(points, tolerance):
+    """Douglas-Peucker: laat punten weg die bijna op een rechte lijn liggen."""
+    if len(points) < 3:
+        return points
+    (x1, y1), (x2, y2) = points[0], points[-1]
+    length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+
+    def distance(p):
+        if length < 1e-6:
+            return ((p[0] - x1) ** 2 + (p[1] - y1) ** 2) ** 0.5
+        return abs((x2 - x1) * (y1 - p[1]) - (x1 - p[0]) * (y2 - y1)) / length
+    index = max(range(1, len(points) - 1), key=lambda i: distance(points[i]))
+    if distance(points[index]) <= tolerance:
+        return [points[0], points[-1]]
+    return simplify(points[:index + 1], tolerance)[:-1] + simplify(points[index:], tolerance)
+
+
+def drawing_points(strokes):
+    """strokes: [(kleurnummer, [(x, y), ...]), ...] in lasercoordinaten."""
+    strokes = [(color, points) for color, points in strokes if len(points) > 1]
+    if not strokes:
+        raise ValueError("Teken eerst iets, of open een SVG.")
+    for tolerance in (1, 2, 3, 5, 8, 12, 18, 25):
+        points = []
+        for color, line in strokes:
+            line = [[round(x), round(y)] for x, y in simplify(line, tolerance)]
+            points.append([*line[0], 0, 0])
+            points += [[x, y, color, 0] for x, y in line[1:]]
+        if len(points) <= MAX_POINTS:
+            return points
+    raise ValueError("Te veel losse lijnen voor de laser. Maak de tekening eenvoudiger.")
+
+
+def points_to_strokes(points):
+    strokes, start = [], None
+    for x, y, color, _flag in points:
+        if color == 0:
+            start = (x, y)
+        elif start is not None or not strokes or strokes[-1][0] != color:
+            first = start or (strokes[-1][1][-1] if strokes else (x, y))
+            strokes.append((color, [first, (x, y)]))
+            start = None
+        else:
+            strokes[-1][1].append((x, y))
+    return strokes
+
+
+def figure_channels(rotate, flow):
+    channels = {}
+    if rotate:
+        channels["rotate"] = 130 + round(rotate * 1.2)
+    if flow:
+        channels["flow"] = 130 + round(flow * 1.2)
+    return channels
+
+
+# ---------------------------------------------------------------- icoontjes
+# Elk icoon is [(kleur, [(x, y), ...]), ...] in een vak van -100 tot 100.
+
+def arc(cx, cy, rx, ry, start=0, end=360, count=24):
+    return [(cx + rx * math.cos(math.radians(start + (end - start) * i / count)),
+             cy + ry * math.sin(math.radians(start + (end - start) * i / count))) for i in range(count + 1)]
+
+
+def face(*parts):
+    return [("geel", arc(0, 0, 95, 95, 90, 450, 32)), *parts]
+
+
+def star(cx, cy, outer, inner, tips=5):
+    return [(cx + (inner if i % 2 else outer) * math.sin(math.pi * i / tips),
+             cy + (inner if i % 2 else outer) * math.cos(math.pi * i / tips)) for i in range(2 * tips + 1)]
+
+
+def heart_shape(cx, cy, size):
+    return [(cx + size * math.sin(a) ** 3, cy + size / 16 * (13 * math.cos(a) - 5 * math.cos(2 * a)
+             - 2 * math.cos(3 * a) - math.cos(4 * a))) for a in (math.pi + 2 * math.pi * i / 14 for i in range(15))]
+
+
+def left_eye(top=45):
+    return ("cyaan", [(-35, top), (-35, top - 28)])
+
+
+def right_eye(top=45):
+    return ("cyaan", [(35, top), (35, top - 28)])
+
+
+SMILE = ("rood", arc(0, -5, 55, 50, 200, 340, 12))
+
+
+def rays(cx, cy, inner, outer, colors, count=10):
+    return [(colors[i % len(colors)], [(cx + r * math.cos(2 * math.pi * i / count),
+                                        cy + r * math.sin(2 * math.pi * i / count)) for r in (inner, outer)])
+            for i in range(count)]
+
+
+def from_repo(name, main, accent):
+    pair = (main, accent)
+    return [(pair[min(role, 1)], [tuple(p) for p in stroke]) for role, stroke in getattr(icons, name)(0)]
+
+
+ICONS = {
+    "smiley": face(left_eye(), right_eye(), SMILE),
+    "lachen": face(("cyaan", arc(-35, 20, 16, 18, 180, 0, 6)), ("cyaan", arc(35, 20, 16, 18, 180, 0, 6)),
+                   ("rood", [*arc(0, -8, 58, 58, 180, 360, 14), (-58, -8)])),
+    "knipoog": face(left_eye(), ("cyaan", [(20, 30), (52, 30)]), SMILE),
+    "verliefd": face(("rood", heart_shape(-35, 28, 22)), ("rood", heart_shape(35, 28, 22)), SMILE),
+    "cool": face(("blauw", [(-68, 40), (-10, 40), (-18, 10), (-58, 10), (-68, 40)]), ("blauw", [(-10, 40), (10, 40)]),
+                 ("blauw", [(10, 40), (68, 40), (58, 10), (18, 10), (10, 40)]), SMILE),
+    "verdrietig": face(left_eye(), right_eye(), ("blauw", arc(0, -65, 45, 35, 160, 20, 10))),
+    "verbaasd": face(left_eye(), right_eye(), ("rood", arc(0, -40, 20, 24, 0, 360, 14))),
+    "tong uit": face(left_eye(), right_eye(), ("cyaan", [(-50, -20), (50, -20)]),
+                     ("rood", [(-5, -20), *arc(17, -45, 22, 25, 180, 360, 8), (39, -20)])),
+    "hart": [("rood", heart_shape(0, 8, 92))],
+    "ster": [("geel", star(0, -5, 98, 40))],
+    "proost": [("cyaan", [(-75, 80), (-15, 60), (-50, -5), (-75, 80)]), ("cyaan", [(-50, -5), (-65, -75)]),
+               ("cyaan", [(-90, -70), (-40, -82)]), ("geel", [(-68, 55), (-22, 40)]),
+               ("cyaan", [(75, 80), (15, 60), (50, -5), (75, 80)]), ("cyaan", [(50, -5), (65, -75)]),
+               ("cyaan", [(90, -70), (40, -82)]), ("geel", [(68, 55), (22, 40)]),
+               ("wit", [(0, 75), (0, 98)]), ("wit", [(-12, 78), (-20, 95)]), ("wit", [(12, 78), (20, 95)])],
+    "vuurwerk": [*rays(0, 25, 18, 70, ("rood", "geel", "groen", "cyaan", "paars"), 10), ("wit", [(0, 0), (-10, -95)])],
+    "vuurpijl": from_repo("rocket", "rood", "geel"),
+    "twaalf uur": [("cyaan", arc(0, 0, 95, 95, 90, 450, 32)), ("geel", [(0, 0), (0, 78)]), ("rood", [(-6, 0), (-6, 50)]),
+                   ("wit", [(95, 0), (80, 0)]), ("wit", [(0, -95), (0, -80)]), ("wit", [(-95, 0), (-80, 0)])],
+    "taart": [("paars", [(-80, -80), (80, -80), (80, -10), (-80, -10), (-80, -80)]),
+              ("wit", [(-80, -30), (-53, -48), (-27, -30), (0, -48), (27, -30), (53, -48), (80, -30)]),
+              *[("cyaan", [(x, -10), (x, 40)]) for x in (-45, 0, 45)],
+              *[("geel", [(x, 48), (x - 9, 62), (x, 85), (x + 9, 62), (x, 48)]) for x in (-45, 0, 45)]],
+    "cadeau": [("rood", [(-75, -85), (75, -85), (75, 30), (-75, 30), (-75, -85)]), ("geel", [(0, -85), (0, 30)]),
+               ("geel", [(-75, -28), (75, -28)]), ("geel", [(0, 30), (-50, 80), (-60, 40), (0, 30)]),
+               ("geel", [(0, 30), (50, 80), (60, 40), (0, 30)])],
+    "kerstboom": [("groen", [(0, 70), (-35, 25), (-18, 25), (-55, -25), (-30, -25), (-75, -75), (75, -75), (30, -25),
+                             (55, -25), (18, 25), (35, 25), (0, 70)]), ("geel", star(0, 84, 16, 7)),
+                  ("rood", [(-12, -75), (-12, -98), (12, -98), (12, -75)])],
+    "sneeuwvlok": [("cyaan", [(-95 * math.cos(math.radians(a)), -95 * math.sin(math.radians(a))),
+                              (95 * math.cos(math.radians(a)), 95 * math.sin(math.radians(a)))]) for a in (30, 90, 150)],
+    "muzieknoot": from_repo("note", "paars", "cyaan"),
+    "zon": from_repo("sun", "geel", "rood"),
+    "bliksem": from_repo("bolt", "geel", "wit"),
+    "danser": from_repo("dancer", "groen", "paars"),
+    "kersen": from_repo("cherry", "rood", "groen"),
+    "doodshoofd": from_repo("skull", "wit", "rood"),
+}
+def polygon(count, turn=90, size=95):
+    return [(size * math.cos(math.radians(turn + 360 * i / count)), size * math.sin(math.radians(turn + 360 * i / count)))
+            for i in range(count + 1)]
+
+
+def box(w, h):
+    return [(-w, -h), (w, -h), (w, h), (-w, h), (-w, -h)]
+
+
+SHAPES = {
+    "horizontale lijn": [("groen", [(-125, 0), (125, 0)])],
+    "verticale lijn": [("groen", [(0, -125), (0, 125)])],
+    "schuine lijn": [("groen", [(-95, -95), (95, 95)])],
+    "kruis": [("rood", [(-90, -90), (90, 90)]), ("rood", [(-90, 90), (90, -90)])],
+    "plus": [("groen", [(-95, 0), (95, 0)]), ("groen", [(0, -95), (0, 95)])],
+    "2 lijnen": [("cyaan", [(-125, y), (125, y)]) for y in (45, -45)],
+    "3 lijnen": [(c, [(-125, y), (125, y)]) for c, y in (("rood", 70), ("groen", 0), ("blauw", -70))],
+    "tralies": [("paars", [(x, -100), (x, 100)]) for x in (-100, -50, 0, 50, 100)],
+    "raster": [("blauw", [(-90, y), (90, y)]) for y in (-90, -30, 30, 90)]
+              + [("blauw", [(x, -90), (x, 90)]) for x in (-90, -30, 30, 90)],
+    "cirkel": [("cyaan", arc(0, 0, 95, 95, 0, 360, 40))],
+    "ovaal": [("cyaan", arc(0, 0, 120, 60, 0, 360, 40))],
+    "ringen": [("rood", arc(0, 0, 95, 95, 0, 360, 36)), ("geel", arc(0, 0, 62, 62, 0, 360, 28)),
+               ("groen", arc(0, 0, 30, 30, 0, 360, 18))],
+    "halve cirkel": [("geel", [*arc(0, -45, 100, 100, 0, 180, 22), (100, -45)])],
+    "vierkant": [("rood", box(85, 85))],
+    "rechthoek": [("rood", box(120, 65))],
+    "ruit": [("paars", polygon(4))],
+    "driehoek": [("geel", polygon(3))],
+    "vijfhoek": [("blauw", polygon(5))],
+    "zeshoek": [("groen", polygon(6, 0))],
+    "achthoek": [("wit", polygon(8, 22.5))],
+    "golf": [("blauw", [(x, 50 * math.sin(x / 20)) for x in range(-125, 126, 5)])],
+    "zigzag": [("geel", [(-120 + 40 * i, 45 if i % 2 else -45) for i in range(7)])],
+    "waaier": [(c, [(0, -95), (x, 95)]) for c, x in zip(("rood", "geel", "groen", "cyaan", "paars"),
+                                                        (-110, -55, 0, 55, 110))],
+    "pijl": [("groen", [(-95, 0), (95, 0)]), ("groen", [(45, 45), (95, 0), (45, -45)])],
+}
+for angle in range(30, 390, 60):           # takjes van de sneeuwvlok
+    a = math.radians(angle)
+    ICONS["sneeuwvlok"].append(("wit", [(90 * math.cos(a - 0.3), 90 * math.sin(a - 0.3)),
+                                        (55 * math.cos(a), 55 * math.sin(a)),
+                                        (90 * math.cos(a + 0.3), 90 * math.sin(a + 0.3))]))
+
+
+# ---------------------------------------------------------------- shows
+
+# Een show is een lijst stappen, zo ook bewaard in een .json-bestand. Elke stap heeft "soort" en "seconden";
+# de stap met "middernacht": true begint om 0:00.
+
+def text_step(text, seconds, color="cyaan", height=300, motion="geen"):
+    return {"soort": "tekst", "tekst": text, "kleur": color, "hoogte": height, "beweging": motion,
+            "seconden": seconds}
+
+
+def sequence_step(name, seconds):
+    return {"soort": "reeks", "naam": name, "seconden": seconds}
+
+
+def digits():
+    colors = ["cyaan", "blauw", "paars", "groen", "cyaan", "geel", "groen", "geel", "rood", "wit"]
+    return [text_step(str(10 - n), 1, color) for n, color in enumerate(colors)]
+
+
+def dutch_steps():
+    feast = {s["naam"]: s for s in feast_steps()}
+
+    def look(name, seconds):
+        return {**feast[name], "seconden": seconds}
+    steps = [text_step("NOG 1 MINUUT", 6), look("pijltjeskring", 12), look("dust devil", 12), text_step("30", 4, "geel"),
+             look("achthoektunnel", 12), text_step("BIJNA!", 4, "paars", 180), *digits(),
+             text_step("2027", 4, "geel"), look("snelle stralen", 5), text_step("GELUKKIG NIEUWJAAR", 7),
+             look("zonnester", 7), text_step("2027", 7, "groen", motion="munt"), look("draaikolk", 8),
+             text_step("PROOST!", 7, "geel"), look("bloemenmolen", 8), text_step("GELUKKIG NIEUWJAAR", 7, "paars"),
+             look("kantelende spiraal", 10), text_step("2027", 10, "cyaan", motion="munt")]
+    steps[16]["middernacht"] = True
+    return steps
+
+
+def repo_steps():
+    """De show uit de repo als losse stappen. De beelden zijn tekeningen, dus de tekst erin ligt vast."""
+    if DATA_FILE.is_file():
+        return read_json(DATA_FILE, {})["countdown"]
+    from shows import nye_countdown
+    cues = sorted((c for c in nye_countdown.cues() if not c.label.startswith(PERSONAL)), key=lambda c: c.at)
+    steps = []
+    for cue, following in zip(cues, [*cues[1:], None]):
+        step = {"naam": cue.label, "seconden": round(following.at - cue.at, 2) if following else 10}
+        if cue.kind == show.BLACKOUT:
+            step["soort"] = "donker"
+        elif cue.kind == show.FRAME:
+            step.update(soort="tekening", punten=cue.points,
+                        kanalen={str(i): v for i, v in enumerate(cue.cnf or []) if v})
+        else:
+            step.update(soort="figuren", beelden=[[s.group, s.picture, s.seconds, s.channels]
+                                                  for s in cue.program_scenes])
+        if cue.label.startswith("MIDNIGHT"):
+            step["middernacht"] = True
+        steps.append(step)
+    return steps
+
+
+def step_label(step):
+    kind = step["soort"]
+    if kind == "tekst":
+        return f"Tekst: {step['tekst']} ({step['kleur']})"
+    if kind == "scroll":
+        return f"Scroll: {step['tekst']}"
+    if kind in ("effect", "figuur"):
+        return f"{kind.capitalize()}: {step['groep']} {step['nummer']}"
+    if kind == "reeks":
+        return f"Reeks: {step['naam']}"
+    return "Donker" if kind == "donker" else f"Beeld: {step.get('naam', 'tekening')}"
+
+
+def step_cue(step, at, room=5.0):
+    """Maakt van een stap een beeld. room: seconden die er zijn om het te versturen."""
+    kind, label = step["soort"], step_label(step)
+    if kind == "tekst":
+        budget = next((n for n in range(MAX_POINTS, 16, -2) if card_need(n) <= room), 16)
+        points = text_points(step["tekst"], step["kleur"], step["hoogte"], budget, thin=True, coarse=step.get("grof", False))
+        return show.frame(at, label, points, MOTIONS[step["beweging"]] or None)
+    if kind == "tekening":
+        channels = {int(k): v for k, v in step.get("kanalen", {}).items()}
+        return show.frame(at, label, step["punten"], channels or None)
+    if kind == "donker":
+        return show.blackout(at, label)
+    if kind == "reeks":
+        return show.program(at, label, choreo.scenes(step["naam"]))
+    if kind == "figuren":
+        return show.program(at, label, [Scene(g, p, s, c) for g, p, s, c in step["beelden"]])
+    if kind == "figuur":
+        return show.program(at, label, Scene(FIGURES[step["groep"]], step["nummer"], 25,
+                                             figure_channels(step["draaien"], step["kleurverloop"])))
+    if kind == "effect":
+        commands = effect_commands(FAMILIES[step["groep"]], step["nummer"], speed=step["snelheid"],
+                                   sound_reactive=step["muziek"], clear_playback=False)
+    elif kind == "scroll":
+        commands = scroll_commands(step["tekst"], step["kleur"], step["snelheid"])
+    else:
+        raise ValueError(f"Onbekende soort stap: {kind}")
+    return show.Cue(at, "los", label, commands=commands)
+
+
+def steps_to_cues(steps):
+    """Beelden met tijden ten opzichte van de middernachtstap (of van het begin als die er niet is)."""
+    if not steps:
+        raise ValueError("De show is nog leeg.")
+    marked = next((i for i, s in enumerate(steps) if s.get("middernacht")), 0)
+    at = -sum(s["seconden"] for s in steps[:marked])
+    cues, room = [], 5.0
+    for step in steps:
+        cues.append(step_cue(step, at, room))
+        at += step["seconden"]
+        room = step["seconden"]
+    return cues
+
+
+def check_steps(steps):
+    """Controleert een geopende show door hem helemaal op te bouwen."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("dit is geen show")
+    for step in steps:
+        step["seconden"] = float(step["seconden"])
+        if not 0.3 <= step["seconden"] <= 3600:
+            raise ValueError("een stap heeft een ongeldige tijd")
+    steps_to_cues(steps)
+    return steps
+
+
+# Persoonlijke teksten van de maker van de repo: die laten we weg.
+PERSONAL = ("Chip", "MAKE SURE", "YOUR TRINKET", "ALHUMDILLAH", "NASA", "BEHIND YOU", "TIME TO HIT", "YEAH BOI",
+            "CAN I GET", "MEOW", "THIS LASER SHOW", "BROUGHT TO YOU", "Claude", "& chatjippity", "(strongly",
+            "& many tokens")
+
+
+SHOWS = {"kort, Nederlands (vanaf 1 minuut ervoor)": dutch_steps,
+         "lang, Engels, uit de repo (vanaf 10 minuten ervoor)": repo_steps}
+
+
+def full_commands(cue):
+    """Alles wat nodig is om dit beeld te tonen, wat er ook voor kwam."""
+    if cue.kind == "los":
+        return cue.commands
+    if cue.kind == show.BUILTIN:
+        return show.standalone(cue)
+    # Eerst de tekening, dan de stand: zo zie je geen oude tekening.
+    # Met beweging kiezen we de stand altijd opnieuw (snelheid 51 is niet SELECT_DRAW), anders neemt de laser die niet over.
+    return [cue.commands[0], select(8, speed=51 if cue.cnf and any(cue.cnf) else 50)]
+
+
+EXIT_WAYS = {1: "korte stukjes", 2: "uit, even wachten en aan", 3: "twee keer kiezen", 4: "uit, tekenen, aan", 5: "stopopdracht"}
+exit_way = {"manier": 1}                     # wordt bij het starten ingelezen
+
+
+SCENE_MAX = 5                                # tienden van seconden
+
+
+def shorten(command):
+    """Alleen het laatste figuur van een reeks, hoogstens een halve seconde. None als de reeks al kort genoeg is.
+
+    Type 1 maakt figuren eerst af voordat hij naar de tekenstand gaat: bij 25 seconden lijkt hij te hangen.
+    """
+    data = bytes.fromhex(command)
+    scenes = [bytearray(data[i:i + 16]) for i in range(6, len(data) - 4, 16)]      # tijd staat op plek 13
+    if max(s[13] for s in scenes) <= SCENE_MAX and sum(s[13] for s in scenes) <= 16:
+        return None
+    scenes[-1][13] = min(scenes[-1][13], SCENE_MAX)
+    return (data[:4] + b"\x81" + data[5:6] + scenes[-1] + data[-4:]).hex().upper()
+
+
+def bridge():
+    """Een cirkel in de figurenstand, in korte stukjes: vandaar kan de laser snel naar een andere stand."""
+    return [scenes_command([Scene(FIGURES["cirkels en spiralen"], 1, SCENE_MAX / 10, figure_channels(0, 60))]), enter_command()]
+
+
+def leave_effect(frame, way=None, figures=None):
+    """Opdrachten (en pauzes in seconden) om van iets bewegends bij een tekening te komen.
+
+    figures: de opdracht van de figuren die nu lopen, of None bij een ingebouwde animatie of scrolltekst.
+    """
+    way = way or exit_way["manier"]
+    if way == 1:
+        first = [c for c in [shorten(figures)] if c] if figures else bridge()
+        return [*first, frame, SELECT_DRAW]
+    return {2: [OFF, 0.9, ON, 0.3, frame, SELECT_DRAW],
+            3: [SELECT_DRAW, 0.5, SELECT_DRAW, frame], 4: [OFF, frame, SELECT_DRAW, ON],
+            5: [point_play_command(""), SELECT_DRAW, frame]}[way]
+
+
+def leave_extra(frame, figures=None):
+    """Hoeveel seconden dat langer duurt dan alleen de tekening en de stand."""
+    steps = leave_effect(frame, figures=figures)
+    return (show.cue_seconds([s for s in steps if isinstance(s, str)]) + sum(s for s in steps if not isinstance(s, str))
+            - show.cue_seconds([frame, SELECT_DRAW]))
+
+
+def prepare_cues(cues, first=None):
+    """Maakt een show geschikt voor type 1: tussen figuur en tekening moet de laser van stand wisselen.
+
+    Kost dat op een plek te veel tijd, dan vervalt een figuur; cijfers en teksten gaan voor.
+    """
+    done = []
+    for cue in sorted((c for c in cues if first is None or c.at >= first), key=lambda c: c.at):
+        figure = cue.kind in (show.BUILTIN, "los")
+        if not figure:
+            show.encode(cue)
+        while True:
+            same = bool(done) and cue.kind != "los" and done[-1].kind != "los" and (
+                (done[-1].kind == show.BUILTIN) == figure)
+            # Bij figuren sturen we de figurenstand altijd mee: type 1 wisselt anders misschien niet.
+            cue.commands = cue.commands[:1] if same and not figure else full_commands(cue)
+            cue.hold = show.cue_seconds(cue.commands) - show.command_seconds(cue.commands[0]) if same and figure else 0
+            cue.send_start = cue.at + cue.hold - cue.seconds
+            if done and not figure and done[-1].kind in (show.BUILTIN, "los"):
+                cue.send_start -= max(0, leave_extra(cue.commands[0], done[-1].commands[0] if done[-1].kind == show.BUILTIN else None))
+            if not done or cue.send_start - done[-1].at - done[-1].hold >= show.COMMAND_GAP_SECONDS + show.MIN_SLACK_SECONDS:
+                done.append(cue)
+                break
+            if figure and done[-1].kind in (show.FRAME, show.BLACKOUT):
+                break
+            done.pop()
+    return done
+
+
+def party_look(previous):
+    name = random.choice([n for n in choreo.SEQUENCES if n not in STROBES and n != previous])
+    return name, [scenes_command(choreo.scenes(name)), enter_command()]
+
+
+# ---------------------------------------------------------------- bewegende figuren
+
+WHITE, RED, VIOLET, BLUE, GREEN, OWN = 0, 16, 32, 48, 64, 80
+
+
+def moving(name, *scenes, up=False):
+    """Een beeld dat de laser zelf laat bewegen. scenes: (groep, figuur, seconden, kanalen)."""
+    step = {"soort": "figuren", "naam": name, "seconden": 10,
+            "beelden": [[group, picture, seconds, channels] for group, picture, seconds, channels in scenes]}
+    if up:
+        step["boven"] = True
+    return step
+
+
+def feast_steps():
+    def one(name, group, picture, **channels):
+        return moving(name, (group, picture, 25, {"color": OWN, **channels}))
+
+    def two(name, group, first, second, **channels):
+        return moving(name, *[(group, p, 6, {"color": OWN, **channels}) for p in (first, second)])
+    return [moving("dust devil", ("arcs", 41, 8, {"rotate": 220, "hmove": 140, "color": WHITE}),
+                   ("arcs", 41, 6, {"rotate": 250, "hmove": 170, "color": WHITE, "wave": 135})),
+            one("paarse wervelwind", "arcs", 41, color=VIOLET, rotate=235, hmove=150),
+            one("gekleurde wervelwind", "arcs", 41, color=RED, rotate=200, vmove=145, wave=140),
+            one("draaikolk", "arcs", 32, rotate=215), one("wilde draaikolk", "arcs", 32, rotate=245, wave=140),
+            one("spiraal", "arcs", 19, rotate=200), one("zwevende spiraal", "arcs", 19, rotate=180, hmove=150, vmove=170),
+            one("kantelende spiraal", "arcs", 19, hflip=150, vflip=165),
+            one("regenboogring", "arcs", 0, flow=200), one("dansende ring", "arcs", 0, hflip=150, vflip=170, flow=170),
+            one("vliegende ring", "arcs", 0, hmove=150, vmove=215, size=90, flow=180),
+            one("wiebelring", "arcs", 37, wave=150, rotate=170), one("zaagblad", "arcs", 33, rotate=230),
+            one("scherven", "arcs", 34, rotate=220), one("scherven op reis", "arcs", 34, rotate=190, hmove=150, size=60),
+            one("zonnester", "arcs", 36, rotate=200, flow=170), one("knipperbloem", "arcs", 44, zoom=150, rotate=170),
+            one("propeller", "arcs", 45, rotate=235), one("bloemblad", "arcs", 46, rotate=190, flow=180),
+            one("tuimelbloem", "arcs", 46, hflip=150, vflip=140), one("bloemenmolen", "arcs", 40, rotate=210),
+            one("acht cirkels", "arcs", 35, rotate=205), one("dansende cirkels", "arcs", 9, rotate=200, vflip=150),
+            one("sterschild", "arcs", 31, vflip=160), one("muziekmunt", "arcs", 42, vflip=160),
+            one("kloppend hart", "arcs", 39, zoom=150), one("draaiend hart", "arcs", 39, vflip=155),
+            one("pijltjeskring", "arcs", 43, rotate=215), one("bogen", "arcs", 47, hflip=150, flow=160),
+            one("stralen", "lines", 39, rotate=200), one("snelle stralen", "lines", 39, rotate=248, flow=200),
+            one("tuimelstralen", "lines", 39, hflip=145, vflip=165),
+            one("vijf stralen", "lines", 25, rotate=215), one("ventilator", "lines", 41, rotate=235),
+            one("windmolen", "lines", 40, rotate=210), one("grote windmolen", "lines", 35, rotate=190, vflip=140),
+            one("ninjaster", "lines", 33, rotate=240), one("ninjaster op reis", "lines", 33, rotate=230, hmove=150, vmove=190),
+            one("twaalfpuntster", "lines", 38, rotate=195, flow=170), one("tuimelvierkant", "lines", 27, hflip=150, vflip=165),
+            one("draaiend vierkant", "lines", 28, rotate=205, flow=170), one("achthoektunnel", "lines", 30, rotate=180, zoom=150),
+            one("losse balken", "lines", 42, rotate=220), one("zandloper", "lines", 45, rotate=190),
+            one("vier blokjes", "lines", 46, rotate=215, flow=160), one("kruislicht", "lines", 23, rotate=205),
+            two("ster en bloem", "arcs", 36, 46, rotate=205), two("molen en ster", "lines", 40, 38, rotate=215),
+            two("ring en spiraal", "arcs", 0, 19, rotate=190, hmove=150),
+            one("draaiende kubus", "animation_b", 11), one("zeshoektunnel", "animation_a", 46),
+            sequence_step("serpent", 14), sequence_step("liquid_sky", 19), sequence_step("stampede", 19),
+            sequence_step("flock", 22), sequence_step("night_hunt", 23)]
+
+
+def disco_moving():
+    """Vlakken en golven die bewegen zonder te draaien, voor boven de hoofden."""
+    def one(name, group, picture, **channels):
+        return moving(name, (group, picture, 25, {"color": OWN, **channels}), up=True)
+    return [one("golvend vlak", "lines", 17, color=GREEN, wave=140), one("golvend vlak snel", "lines", 17, color=BLUE, wave=190),
+            one("rode golf", "lines", 17, color=RED, wave=165), one("stromende kleuren", "lines", 17, flow=190, color=112),
+            one("golf van kleuren", "lines", 0, flow=180, wave=150), one("zwevend vlak", "lines", 17, color=VIOLET, hmove=150),
+            one("slang", "arcs", 26, color=GREEN, hmove=150, wave=140), one("snelle slang", "arcs", 26, hmove=195, wave=170),
+            one("rustige slang", "arcs", 27, hmove=140), one("dansende golf", "arcs", 26, flow=190, wave=155),
+            one("lopende strepen", "lines", 11, hmove=160), one("parelsnoer", "arcs", 7, hmove=150),
+            one("golvende parels", "arcs", 7, wave=150, flow=160), one("rij spiralen", "arcs", 23, hmove=145, flow=170),
+            one("tralies", "lines", 18, hmove=150), one("golvende tralies", "lines", 18, wave=150, flow=170),
+            one("blokjestrein", "lines", 47, hmove=175)]
+
+
+# Icoontjes uit de repo (shows/icons.py): naam daar -> (naam hier, hoofdkleur, tweede kleur)
+REPO_ICONS = {
+    "laugh": ("schater", "geel", "rood"), "shock": ("schrik", "geel", "cyaan"), "calm": ("rustig gezicht", "geel", "cyaan"),
+    "dizzy": ("duizelig", "geel", "paars"), "lips": ("lippen", "rood", "wit"), "mask": ("masker", "paars", "geel"),
+    "sunglasses": ("zonnebril", "blauw", "wit"), "crown": ("kroon", "geel", "rood"), "gem": ("diamant", "cyaan", "wit"),
+    "heart_arrow": ("hart met pijl", "rood", "geel"), "cherry_heart": ("kersenhart", "rood", "groen"),
+    "heart_in_hands": ("hart in handen", "geel", "rood"), "champagne": ("champagne", "geel", "groen"),
+    "cocktail": ("cocktail", "cyaan", "rood"), "pint": ("glas bier", "geel", "wit"), "exposure_coupe": ("coupe", "cyaan", "geel"),
+    "confetti": ("confetti", "geel", "paars"), "balloon": ("ballon", "rood", "wit"), "survey_balloon": ("luchtballon", "rood", "geel"),
+    "gift_box": ("doos met strik", "paars", "geel"), "candle": ("kaars", "wit", "geel"), "torch": ("fakkel", "geel", "rood"),
+    "flame": ("vlam", "rood", "geel"), "bonfire": ("kampvuur", "geel", "rood"), "chili": ("peper", "rood", "groen"),
+    "pastry": ("gebakje", "geel", "paars"), "dinner_plate": ("bord met bestek", "wit", "cyaan"), "ice_cube": ("ijsblokje", "cyaan", "wit"),
+    "mirror_ball": ("discobal", "cyaan", "wit"), "dancefloor": ("dansvloer", "paars", "cyaan"), "samba_dancer": ("sambadanser", "groen", "geel"),
+    "ballerina": ("ballerina", "paars", "wit"), "voguer": ("poserende danser", "cyaan", "paars"), "singer": ("zanger", "geel", "cyaan"),
+    "microphone": ("microfoon", "wit", "cyaan"), "headphones": ("koptelefoon", "paars", "cyaan"), "record": ("plaat", "wit", "rood"),
+    "decks": ("draaitafels", "cyaan", "rood"), "sound_system": ("geluidsinstallatie", "blauw", "cyaan"), "drum_kit": ("drumstel", "rood", "wit"),
+    "hand_drum": ("trommel", "geel", "rood"), "drumsticks": ("drumstokken", "geel", "wit"), "megaphone": ("megafoon", "rood", "wit"),
+    "flip_cassette": ("cassettebandje", "paars", "wit"), "crowd": ("publiek", "blauw", "cyaan"), "embrace": ("omhelzing", "rood", "cyaan"),
+    "handshake": ("handdruk", "geel", "cyaan"), "praying": ("gevouwen handen", "geel", "wit"), "peace_sign": ("vredesteken", "groen", "wit"),
+    "hand": ("hand", "geel", "wit"), "warning": ("waarschuwing", "geel", "rood"), "no_smoking": ("niet roken", "rood", "wit"),
+    "clover": ("klavertje", "groen", "wit"), "dice": ("dobbelsteen", "wit", "rood"), "gamepad": ("spelcomputer", "paars", "groen"),
+    "dartboard": ("dartbord", "rood", "groen"), "football": ("voetbal", "wit", "cyaan"), "basketball": ("basketbal", "geel", "rood"),
+    "baseball": ("honkbal", "wit", "rood"), "boxing_ring": ("boksring", "rood", "wit"), "bicycle": ("fiets", "groen", "wit"),
+    "race_car": ("raceauto", "rood", "wit"), "car_front": ("auto", "blauw", "geel"), "lowrider": ("lage auto", "paars", "geel"),
+    "airliner": ("vliegtuig", "wit", "cyaan"), "paper_plane": ("papieren vliegtuig", "wit", "cyaan"), "cruise_ship": ("cruiseschip", "wit", "blauw"),
+    "steam_locomotive": ("stoomtrein", "groen", "rood"), "road": ("weg", "wit", "geel"), "anchor": ("anker", "blauw", "wit"),
+    "surfer": ("surfer", "geel", "cyaan"), "swimmer": ("zwemmer", "geel", "cyaan"), "runner": ("hardloper", "groen", "wit"),
+    "globe": ("wereldbol", "blauw", "groen"), "eiffel_tower": ("eiffeltoren", "geel", "wit"), "clock_tower": ("klokkentoren", "geel", "wit"),
+    "temple": ("tempel", "wit", "geel"), "fairy_castle": ("sprookjeskasteel", "paars", "geel"), "house": ("huis", "geel", "rood"),
+    "door": ("deur", "geel", "wit"), "bed": ("bed", "blauw", "wit"), "snooze": ("slapen", "blauw", "wit"),
+    "moon": ("maan", "geel", "wit"), "cloud": ("wolk", "wit", "blauw"), "storm_cloud": ("onweerswolk", "blauw", "geel"),
+    "shooting_star": ("vallende ster", "geel", "wit"), "sunset": ("zonsondergang", "geel", "rood"), "snowflake": ("sneeuwkristal", "cyaan", "wit"),
+    "palm": ("palmboom", "groen", "geel"), "leaf": ("blad", "groen", "wit"), "sprout": ("kiemplantje", "groen", "geel"),
+    "flamingo": ("flamingo", "paars", "wit"), "toucan": ("toekan", "groen", "geel"), "lion": ("leeuw", "geel", "rood"),
+    "bat_flight": ("vleermuis", "paars", "wit"), "ghost": ("spook", "wit", "cyaan"), "skeleton": ("skelet", "wit", "rood"),
+    "headstone": ("grafsteen", "wit", "groen"), "spider_web": ("spinnenweb", "wit", "paars"), "wings": ("vleugels", "wit", "cyaan"),
+    "caped_hero": ("superheld", "rood", "blauw"), "greek_helmet": ("helm", "geel", "rood"), "shield": ("schild", "blauw", "geel"),
+    "key": ("sleutel", "geel", "wit"), "padlock": ("hangslot", "geel", "wit"), "magnifier": ("vergrootglas", "cyaan", "wit"),
+    "lightbulb": ("lamp", "geel", "wit"), "battery": ("batterij", "groen", "wit"), "smartphone": ("telefoon", "cyaan", "wit"),
+    "telephone": ("oude telefoon", "rood", "wit"), "television": ("televisie", "blauw", "wit"), "turbine": ("windturbine", "wit", "cyaan"),
+    "atom": ("atoom", "cyaan", "rood"), "infinity": ("oneindig", "paars", "cyaan"), "hourglass": ("zandloper", "geel", "wit"),
+    "alarm_clock": ("wekker", "rood", "wit"), "wristwatch": ("horloge", "wit", "geel"), "stopwatch": ("stopwatch", "wit", "rood"),
+    "cash": ("geld", "groen", "wit"), "coin": ("munt", "geel", "wit"), "gold_bar": ("goudstaaf", "geel", "wit"),
+    "envelope": ("envelop", "wit", "rood"), "open_book": ("boek", "wit", "cyaan"), "mortarboard": ("afstudeerhoed", "blauw", "geel"),
+    "fashion_camera": ("camera", "wit", "cyaan"), "shirt": ("shirt", "cyaan", "wit"), "handbag": ("handtas", "paars", "geel"),
+    "suitcase": ("koffer", "geel", "wit"), "parent_and_child": ("ouder en kind", "groen", "geel"), "jigsaw_heart": ("puzzelhart", "rood", "paars"),
+    "eclipse": ("zonsverduistering", "geel", "wit"), "teardrop": ("druppel", "blauw", "wit"), "trampoline": ("trampoline", "blauw", "geel"),
+    "theatre_marquee": ("theaterbord", "geel", "rood"), "peek": ("gluren", "geel", "wit"), "arrow": ("pijl", "groen", "wit")}
+ENGLISH = {"red": "rood", "green": "groen", "blue": "blauw", "yellow": "geel", "cyan": "cyaan", "purple": "paars", "white": "wit"}
+
+
+def fit_points(points, half=300):
+    """In het midden en op maat, zodat elk plaatje even groot begint."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    middle = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    scale = half / (max(max(xs) - min(xs), max(ys) - min(ys)) / 2 or 1)
+    return [[round((p[0] - middle[0]) * scale), round((p[1] - middle[1]) * scale), p[2], p[3]] for p in points]
+
+
+def repo_icon_steps():
+    if DATA_FILE.is_file():
+        return read_json(DATA_FILE, {})["icons"]
+    to_english = {dutch: english for english, dutch in ENGLISH.items()}
+    result = []
+    for key, (name, main_color, accent) in REPO_ICONS.items():
+        if key in icons.ICONS:
+            points = icons.icon(key, 0, (to_english[main_color], to_english[accent]), 250)
+            result.append({"soort": "tekening", "naam": name, "punten": fit_points(points), "kanalen": {}, "seconden": 5})
+    return result
+
+
+def library_steps():
+    """Losse beelden uit de bibliotheek van de repo die geen eigen naam of muziek nodig hebben."""
+    if DATA_FILE.is_file():
+        return read_json(DATA_FILE, {})["library"]
+    from shows import library
+    catalogue = read_json(ROOT / "docs" / "library" / "library.json", [])
+    result, seen = [], set()
+    for entry in catalogue:
+        name = entry["id"].partition(":")[2]
+        if entry["kind"] not in ("geo", "haze", "nye", "safari") or name in seen or name == "eyes_close":
+            continue
+        seen.add(name)
+        cue = library.get(entry["id"]).cues(at=0)[0]
+        if cue.kind == show.FRAME and len(cue.points) > 1:
+            result.append({"soort": "tekening", "naam": name.replace("_", " "), "punten": [list(p) for p in cue.points],
+                           "kanalen": {str(i): v for i, v in enumerate(cue.cnf or []) if v}, "seconden": 8})
+    return result
+
+
+def countdown_steps():
+    """Elk beeld uit de Engelse aftelshow een keer: eerst de figuren, dan de tekeningen en teksten."""
+    seen, figures, frames = set(), [], []
+    for step in repo_steps():
+        content = json.dumps([step.get("punten"), step.get("beelden"), step.get("kanalen")])
+        if step["soort"] == "donker" or content in seen:
+            continue
+        seen.add(content)
+        step.pop("middernacht", None)
+        step["seconden"] = max(3, min(10, step["seconden"]))
+        (figures if step["soort"] == "figuren" else frames).append(step)
+    return figures + frames
+
+
+def with_speed(value, speed):
+    """Schaalt een bewegingskanaal: 128 is stil tot 255 het snelst; lagere waarden zijn vaste standen."""
+    return value if value < 128 else max(130, min(254, round(128 + (value - 128) * speed / 70)))
+
+
+# ---------------------------------------------------------------- live raster
+
+# Kleurkanaal van de ingebouwde figuren; geel en cyaan bestaan daar niet als vaste kleur.
+FIGURE_COLORS = {"wit": 0, "rood": 16, "paars": 32, "blauw": 48, "groen": 64}
+EFFECT_COLORS = {"rood": "red", "groen": "green", "blauw": "blue", "geel": "yellow", "cyaan": "cyan",
+                 "paars": "purple", "wit": "white"}
+FIGURE_MOTIONS = {"draaien": {"rotate": 150}, "munt": {"vflip": 150}, "kantelen": {"hflip": 150},
+                  "zoomen": {"zoom": 150}, "golven": {"wave": 150}}
+MORE_ICONS = {"luidspreker": ("speaker", "cyaan", "geel"), "stel": ("couple", "rood", "cyaan"),
+              "mensen": ("people", "groen", "geel"), "handen": ("hands", "geel", "wit"),
+              "oog": ("eye", "cyaan", "blauw"), "vraagteken": ("question", "paars", "wit"),
+              "uitroepteken": ("exclaim", "rood", "wit"), "metronoom": ("metronome", "wit", "rood"),
+              "glitters": ("sparkles", "geel", "wit"), "vogels": ("birds", "cyaan", "wit"),
+              "golf": ("wave", "blauw", "cyaan"), "spiraal": ("spiral", "groen", "paars")}
+
+
+def icon_step(name, shapes):
+    strokes = [(COLORS[color], [(x * 2.6, y * 2.6) for x, y in points]) for color, points in shapes]
+    return {"soort": "tekening", "naam": name, "punten": drawing_points(strokes), "kanalen": {}, "seconden": 5}
+
+
+def figure_step(group, number):
+    return {"soort": "figuur", "groep": group, "nummer": number, "draaien": 0, "kleurverloop": 0, "seconden": 8}
+
+
+def effect_step(group, number):
+    return {"soort": "effect", "groep": group, "nummer": number, "snelheid": 70, "muziek": False, "seconden": 8}
+
+
+def disco_steps():
+    """Vlakken van licht voor boven de hoofden: alles staat in de bovenste helft van het beeld."""
+    def wave(y, height, length, phase=0):
+        return [(x, y + height * math.sin(x / length + phase)) for x in range(-330, 331, 15)]
+
+    def flat(y):
+        return [(x, y) for x in range(-330, 331, 60)]
+
+    def step(name, shapes, **channels):
+        return {"soort": "tekening", "naam": name, "kanalen": {k[1:]: v for k, v in channels.items()}, "seconden": 8,
+                "boven": True, "punten": drawing_points([(COLORS[c], p) for c, p in shapes])}
+    # Beide uiteinden iets anders, zodat vereenvoudigen de punten van een rechte lijn niet weghaalt.
+    return [step("lijn", [("groen", flat(170))]),
+            step("golf", [("groen", wave(170, 60, 70))]),
+            step("dubbele golf", [("blauw", wave(230, 40, 70)), ("cyaan", wave(110, 40, 70, 3.1))], k11=100),
+            step("gekruiste golf", [("rood", wave(170, 60, 80)), ("blauw", wave(170, 60, 80, 3.14))], k11=90),
+            step("drie golven", [(c, wave(y, 25, 60)) for c, y in (("rood", 260), ("groen", 170), ("blauw", 80))],
+                 k11=100),
+            step("twee lijnen", [("cyaan", flat(230)), ("paars", flat(110))]),
+            step("drie lijnen", [("rood", flat(270)), ("groen", flat(180)), ("blauw", flat(90))]),
+            step("onderbroken lijn", [("groen", [(x, 170), (x + 60, 170)]) for x in range(-330, 300, 110)]),
+            step("zaagtand", [("geel", [(-320 + 80 * i, 220 if i % 2 else 120) for i in range(9)])], k11=90),
+            step("waaier omhoog", [(c, [(0, 30), (x, 320)]) for c, x in zip(
+                ("rood", "geel", "groen", "cyaan", "blauw", "paars"), (-300, -180, -60, 60, 180, 300))]),
+            step("tunnel boven", [("paars", arc(0, 175, 140, 140, 0, 360, 36))]),
+            step("vingers", [("groen", [(0, 20), (x, 320)]) for x in range(-160, 161, 40)]),
+            step("brede vingers", [("paars", [(0, 20), (x, 320)]) for x in range(-320, 321, 80)]),
+            step("dubbele waaier", [("cyaan", [(s * 200, 20), (s * 200 + x, 320)]) for s in (-1, 1)
+                                    for x in (-110, -55, 0, 55, 110)]),
+            step("kruisende beams", [(c, p) for c, p in (("paars", [(-320, 80), (320, 260)]),
+                                                         ("cyaan", [(-320, 260), (320, 80)]))]),
+            step("zoeklichten", [("wit", [(-250, 20), (-120, 320)]), ("wit", [(250, 20), (120, 320)])]),
+            step("lichtpoort", [("blauw", [(-260, 20), (-260, 300), (260, 300), (260, 20)])]),
+            step("dubbele helix", [("cyaan", wave(170, 60, 50)), ("paars", wave(170, 60, 50, math.pi))]),
+            step("schuin vlak", [("cyaan", [(-330, 100), (330, 240)])]),
+            step("ladder", [("geel", [(-60 - i * 40, 60 + i * 60), (60 + i * 40, 60 + i * 60)]) for i in range(5)])]
+
+
+def pattern_steps():
+    """Geometrische patronen, berekend met formules. Een kleurlijst verdeelt de lijn in stukken."""
+    turn = 2 * math.pi
+
+    def curve(name, colors, function, count=150, **channels):
+        points = [function(turn * i / count) for i in range(count + 1)]
+        biggest = max(max(abs(x), abs(y)) for x, y in points) or 1
+        points = [(x * 300 / biggest, y * 300 / biggest) for x, y in points]
+        size = math.ceil(count / len(colors))
+        strokes = [(COLORS[c], points[i * size:(i + 1) * size + 1]) for i, c in enumerate(colors)]
+        return finish(name, strokes, channels)
+
+    def finish(name, strokes, channels):
+        return {"soort": "tekening", "naam": name, "kanalen": {k[1:]: v for k, v in channels.items()}, "seconden": 8,
+                "punten": drawing_points(strokes)}
+
+    def polar(radius):
+        return lambda t: (radius(t) * math.cos(t), radius(t) * math.sin(t))
+
+    def lissajous(a, b, phase):
+        return lambda t: (math.sin(a * t + phase), math.sin(b * t))
+
+    def spiro(big, small, pen):
+        return lambda t: ((big - small) * math.cos(t * small) + pen * math.cos((big - small) * t),
+                          (big - small) * math.sin(t * small) - pen * math.sin((big - small) * t))
+
+    def nested(name, sides, count, colors, twist=0, **channels):
+        return finish(name, [(COLORS[colors[i % len(colors)]],
+                              polygon(sides, 90 + twist * i, 300 * (count - i) / count)) for i in range(count)], channels)
+
+    def around(name, colors, count, line, **channels):
+        strokes = []
+        for i in range(count):
+            a = turn * i / count
+            strokes.append((COLORS[colors[i % len(colors)]],
+                            [(x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)) for x, y in line]))
+        return finish(name, strokes, channels)
+    rainbow = ("rood", "geel", "groen", "cyaan", "blauw", "paars")
+    return [curve("roos 3", ("paars",), polar(lambda t: math.cos(3 * t)), 90),
+            curve("roos 5", ("rood", "geel"), polar(lambda t: math.cos(5 * t)), 120, k6=145),
+            curve("roos 4", ("cyaan", "blauw"), polar(lambda t: math.cos(2 * t)), 110, k6=210),
+            curve("bloem 6", ("paars", "cyaan"), polar(lambda t: 1 + 0.45 * math.cos(6 * t)), 140, k6=145),
+            curve("bloem 8", rainbow, polar(lambda t: 1 + 0.3 * math.cos(8 * t)), 144, k6=145),
+            curve("zeester", ("geel",), polar(lambda t: 1 + 0.6 * math.cos(5 * t)), 120, k6=140),
+            curve("lus 1:2", ("groen",), lissajous(1, 2, 0), 80),
+            curve("lus 2:3", ("cyaan", "groen"), lissajous(2, 3, 0.6), 130, k8=150),
+            curve("lus 3:4", ("rood", "paars", "blauw"), lissajous(3, 4, 0.4), 150),
+            curve("lus 3:5", ("blauw", "cyaan"), lissajous(3, 5, 0.5), 150, k8=145),
+            curve("spirograaf 5", ("paars", "rood"), spiro(5, 2, 2.4), 150, k6=140),
+            curve("spirograaf 7", ("cyaan", "groen"), spiro(7, 3, 3.2), 152, k6=210),
+            curve("spirograaf 8", rainbow, spiro(8, 3, 2.6), 150),
+            curve("spiraal", ("groen", "cyaan", "blauw"), lambda t: (t * math.cos(4 * t), t * math.sin(4 * t)), 140, k6=170),
+            curve("kleine spiraal", ("paars",), lambda t: (t * math.cos(2 * t), t * math.sin(2 * t)), 80, k6=230),
+            curve("vlinder", ("paars", "rood", "geel"), lambda t: (
+                math.sin(t) * (math.exp(math.cos(t)) - 2 * math.cos(4 * t)),
+                math.cos(t) * (math.exp(math.cos(t)) - 2 * math.cos(4 * t))), 150, k8=140),
+            curve("vier punten", ("cyaan",), lambda t: (math.cos(t) ** 3, math.sin(t) ** 3), 80, k6=145),
+            curve("strik", ("rood", "geel"), lambda t: (math.cos(t), math.sin(t) * math.cos(t)), 80, k7=145),
+            nested("vierkanten in elkaar", 4, 6, ("paars", "blauw"), 12, k6=140),
+            nested("driehoeken in elkaar", 3, 6, ("geel", "rood"), 15, k6=210),
+            nested("zeshoektunnel", 6, 5, ("groen", "cyaan"), 0, k5=110),
+            nested("vijfhoektunnel", 5, 5, rainbow, 10, k5=110),
+            nested("regenboogtunnel", 12, 6, rainbow, 0, k5=30),
+            around("zon", ("geel", "rood"), 16, [(120, 0), (300, 0)], k6=145),
+            around("dubbele zon", rainbow, 24, [(150, 0), (300, 0)], k6=210),
+            around("windmolen", rainbow, 6, [(0, 0), (300, 0), (190, 110), (0, 0)], k6=150),
+            around("molen met bogen", ("cyaan", "paars"), 6, [(0, 0), (110, 20), (210, 80), (280, 180)], k6=220),
+            around("sterrenkrans", ("wit", "geel"), 6, [(p[0] * 0.7 + 200, p[1] * 0.7) for p in star(0, 0, 98, 40)], k6=140),
+            around("ringenkrans", rainbow, 6, arc(170, 0, 110, 110, 0, 360, 22), k6=145),
+            around("ovalenkruis", ("rood", "groen", "blauw"), 3, arc(0, 0, 300, 90, 0, 360, 36), k6=140),
+            around("blokkenkrans", ("groen", "geel"), 8, [(180, -35), (250, -35), (250, 35), (180, 35), (180, -35)], k6=215),
+            around("zigzagring", ("paars",), 12, [(200, 0), (300 * math.cos(turn / 24), 300 * math.sin(turn / 24)),
+                                                  (200 * math.cos(turn / 12), 200 * math.sin(turn / 12))], k6=145)]
+
+
+def make_pages():
+    """Paginanaam -> stappen."""
+    icon_page = {name: icon_step(name, shapes) for name, shapes in ICONS.items()}
+    icon_page.update({name: icon_step(name, from_repo(*how)) for name, how in MORE_ICONS.items()})
+    colors = [c for c in COLORS if c != "wit"]
+
+    def words(*texts):
+        return [text_step(text, 5, colors[i % len(colors)]) for i, text in enumerate(texts)]
+
+    def figures(group, numbers):
+        return [figure_step(group, n) for n in numbers if addressable(FIGURES[group], n)]
+    new_year = [*digits(), *words("2027", "GELUKKIG NIEUWJAAR", "PROOST!", "DAG 2026", "BIJNA!", "NOG EVEN",
+                                  "HOERA!", "HAPPY NEW YEAR", "KUSJES!", "OP NAAR BUITEN!"),
+                *[icon_page[n] for n in ("proost", "vuurwerk", "vuurpijl", "twaalf uur", "hart", "ster")],
+                *[s for s in countdown_steps() if s["naam"].startswith("Fireworks")]]
+    party = words("DANS!", "SPRING!", "HANDEN OMHOOG", "HARDER!", "ZING MEE", "WOW", "YES!", "NOG EEN KEER",
+                  "LA LA LA", "HEY!", "HO!", "POLONAISE", "RUSTIG AAN", "PAUZE", "BAR OPEN", "OLIEBOLLEN!",
+                  "SPELLETJE?", "WIE WINT?", "JOUW BEURT", "FOUT!", "GOED ZO!", "TOP 2000", "WELKOM", "TOT ZIENS")
+    more_icons = repo_icon_steps()
+    slow = {"dust_devil", "serpent", "liquid_sky", "stampede", "flock", "night_hunt"}
+    return {"Laseranimaties": [effect_step("animaties", n) for n in range(1, EFFECTS_PER_FAMILY + 1)],
+            "Laserlijnen": [effect_step("lijnen", n) for n in range(1, EFFECTS_PER_FAMILY + 1)],
+            "Feest": feast_steps(), "Disco boven": disco_moving() + disco_steps(), "Patronen": pattern_steps(),
+            "Meer patronen": library_steps(), "Icoontjes": list(icon_page.values()) + more_icons,
+            "Vormen": [icon_step(name, shapes) for name, shapes in SHAPES.items()],
+            "Teksten": party, "Oud en nieuw": new_year, "Aftelshow Engels": countdown_steps(),
+            "Snelle reeksen": [sequence_step(n, 8) for n in choreo.SEQUENCES if n not in slow],
+            "Lijnfiguren": figures("lijnen", range(52)), "Cirkelfiguren": figures("cirkels en spiralen", range(52)),
+            "Stippen": figures("grote stippen", range(26)) + figures("stippen", range(26)),
+            "Bewegende figuren": figures("animaties 1", range(51)) + figures("animaties 2", range(14)),
+            "Buiten": [effect_step("outdoor", n) for n in range(1, EFFECTS_PER_FAMILY + 1)]}
+
+
+def live_cue(step, live, at=0, room=5.0):
+    """Een stap met de live knoppen erop: kleur, grootte, plaats en beweging."""
+    if step["soort"] == "effect":
+        color = EFFECT_COLORS.get(live["kleur"], "original")
+        commands = effect_commands(FAMILIES[step["groep"]], step["nummer"], color=color, size=round(live["grootte"] / 2),
+                                   speed=live.get("snelheid", step["snelheid"]),
+                                   sound_reactive=live.get("muziek", step["muziek"]), clear_playback=False)
+        return show.Cue(at, "los", step_label(step), commands=commands)
+    if step.get("boven"):          # blijft boven de hoofden: niet draaien, kantelen of naar beneden schuiven
+        allowed = live["beweging"] in ("eigen", "geen", "golven")
+        live = {**live, "y": max(0, live["y"]), "beweging": live["beweging"] if allowed else "eigen"}
+    cue = step_cue(step, at, room)
+    color, scale, motion = live["kleur"], live["grootte"] / 100, live["beweging"]
+    speed = live.get("snelheid", 70)
+    if cue.kind == show.FRAME:
+        limit = art.PROJECTOR_LIMIT
+        points = [[max(-limit, min(limit, round(x * scale + live["x"]))),
+                   max(-limit, min(limit, round(y * scale + live["y"]))),
+                   COLORS[color] if c and color != "eigen" else c, flag] for x, y, c, flag in cue.points]
+        channels = {i: v for i, v in enumerate(cue.cnf or []) if v} if motion == "eigen" else MOTIONS[motion]
+        turning = channels.get(6, 0)
+        channels = {i: v if i == 5 else with_speed(v, speed) for i, v in channels.items()}
+        if turning >= 128:                          # draairichting behouden: 192 en hoger is linksom
+            start = 192 if turning >= 192 else 128
+            channels[6] = max(start + 2, min(start + 62, round(start + (turning - start) * speed / 70)))
+        return show.frame(at, cue.label, points, channels or None)
+    if cue.kind == show.BUILTIN:
+        scenes = []
+        for scene in cue.program_scenes:
+            channels = dict(scene.channels)
+            if color in FIGURE_COLORS:
+                channels["color"] = FIGURE_COLORS[color]
+            if scale < 1:
+                channels["size"] = min(230, max(channels.get("size", 0), round((1 - scale) * 200)))
+            channels.update(FIGURE_MOTIONS.get(motion, {}))
+            channels = {k: v if k in ("color", "size") else with_speed(v, speed) for k, v in channels.items()}
+            seconds = scene.seconds
+            if len(cue.program_scenes) > 1:
+                seconds = max(0.1, min(25.5, round(seconds * 70 / speed, 1)))
+            scenes.append(Scene(scene.group, scene.picture, seconds, channels))
+        return show.program(at, cue.label, scenes)
+    return cue
+
+
+def cue_commands(cue):
+    if cue.kind in (show.FRAME, show.BLACKOUT):
+        show.encode(cue)
+    return full_commands(cue)
+
+
+# ---------------------------------------------------------------- muziek
+
+class Loudness:
+    """Geluidssterkte van een nummer, zoals het venster die doorgeeft: 10 metingen per seconde."""
+
+    def __init__(self, name, levels):
+        self.path, self.levels, self.seconds = name, levels, len(levels) / 10
+
+    def loudness(self, start, end):
+        part = self.levels[int(start * 10):max(int(start * 10) + 1, int(end * 10))]
+        return sum(part) / len(part) if part else 0.0
+
+
+def laser_scenes(steps):
+    """De figuren van een show als programma dat de laser zelf afspeelt: hoogstens 20 beelden, geen tekst."""
+    scenes, skipped = [], []
+    for step in steps:
+        if step["soort"] == "figuur":
+            left = step["seconden"]
+            while left >= 0.1:
+                part = step_cue({**step}, 0).program_scenes[0]
+                scenes.append(Scene(part.group, part.picture, round(min(left, 25), 1), part.channels))
+                left -= 25
+        elif step["soort"] in ("reeks", "figuren"):
+            scenes += step_cue(step, 0).program_scenes
+        else:
+            skipped.append(step_label(step))
+    if not scenes:
+        raise ValueError("Er zitten geen figuren of reeksen in je show. Tekst en tekeningen kan de laser niet als "
+                         "programma bewaren.")
+    if len(scenes) > MAX_SCENES:
+        raise ValueError(f"Dit zijn {len(scenes)} beelden en de laser kan er {MAX_SCENES} bewaren. Een reeks telt als "
+                         "7 tot 20 beelden, een losse figuur als 1.")
+    return scenes, skipped
+
+
+def beat_steps(audio, bpm, first_beat):
+    """Vult een heel nummer: rustige beelden bij zachte stukken, snelle figuren bij harde."""
+    beat = 60 / bpm
+    bar = 4 * beat
+    pages, feast = make_pages(), feast_steps()
+    calm = pages["Icoontjes"][:24] + pages["Patronen"] + [figure_step("cirkels en spiralen", n) for n in range(0, 47, 5)]
+    moves = [s for s in feast if s["soort"] == "figuren"]
+    loud = [s for s in moves if any(v >= 205 for scene in s["beelden"] for v in scene[3].values())]
+    middle = [s for s in moves if s not in loud]
+    first_beat %= bar
+    bars = [first_beat + i * bar for i in range(int((audio.seconds - first_beat) / bar))]
+    if len(bars) < 2:
+        raise ValueError("Dit nummer is te kort om een show van te maken.")
+    levels = [audio.loudness(t, t + bar) for t in bars]
+    order = sorted(levels)
+    low, high = order[len(order) // 3], order[2 * len(order) // 3]
+    steps = [{"soort": "donker", "seconden": round(first_beat, 3)}] if first_beat >= 0.5 else []
+    chosen, index = random.Random(audio.path), 0
+    last = None
+    while index < len(bars):
+        level = levels[index]
+        jump = index > 0 and level > 1.5 * levels[index - 1] and level >= high
+        kind, length = ((calm, 4) if level <= low else (middle, 2) if level < high else (loud, 1))
+        end = index + 1
+        while end < min(len(bars), index + length) and not levels[end] > 1.5 * level:
+            end += 1
+        if jump:
+            step = next(s for s in feast if s["naam"] == "snelle stralen")
+        else:
+            step = chosen.choice([s for s in kind if step_label(s) != last])
+        last = step_label(step)
+        steps.append({**step, "seconden": round((end - index) * bar, 4)})
+        index = end
+    if first_beat < 0.5:
+        steps[0]["seconden"] += first_beat
+    steps.append({"soort": "donker", "seconden": 2})
+    return steps
+
+
+def on_beat(steps, bpm, first_beat):
+    """Legt elke wissel op de dichtstbijzijnde tel; een beeld duurt minstens een tel."""
+    beat = 60 / bpm
+    result, edge, new_edge = [], 0.0, 0.0
+    for step in steps:
+        edge += step["seconden"]
+        number = round((edge - first_beat) / beat)
+        target = first_beat + number * beat
+        while target < new_edge + beat * 0.99:
+            target += beat
+        result.append({**step, "seconden": round(target - new_edge, 4)})
+        new_edge = target
+    return result
+
+
+# ---------------------------------------------------------------- bluetooth
+
+SELECT_DRAW = select(8)
+
+
+def keep_awake(on):
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000003 if on else 0x80000000)
+
+
+class Laser(threading.Thread):
+    """Houdt de verbinding open. Alleen de nieuwste opdracht telt; Uit gaat altijd voor."""
+
+    def __init__(self, address, report):
+        super().__init__(daemon=True)
+        self.address, self.report = address, report
+        self.lock = threading.Lock()
+        self.job = None
+        self.quit = False
+        self.lost = False
+        self.client = None
+        self.name = None           # bluetooth-naam en adres van de verbonden laser
+        self.connected_to = None
+        self.found = None          # lasers van de laatste zoekactie: [{"naam", "adres", "sterkte"}]
+        self.ever = False          # is er al een keer verbinding geweest?
+        self.is_on = False
+        self.size = None
+        self.in_show = False
+        self.want_size = None      # gevraagd projectieformaat, wordt tussendoor ingesteld
+        self.figures = None        # de laatst verstuurde figuren
+        self.confirm = 0           # na een animatie nog een keer de tekenstand kiezen
+        self.mode = None           # stand waarin wij de laser het laatst zetten
+
+    # Vanuit het venster:
+    def show(self, label, commands):
+        with self.lock:
+            self.job = (label, commands)
+
+    def off(self):
+        with self.lock:
+            self.job = ("Uit", None)
+
+    def close(self):
+        with self.lock:
+            self.job, self.quit = ("Uit", None), True
+
+    # In de achtergrond:
+    def run(self):
+        if sys.platform == "win32":
+            ctypes.windll.winmm.timeBeginPeriod(1)   # nauwkeurige pauzes, nodig voor de maat van de show
+        asyncio.run(self.loop())
+
+    def take(self):
+        with self.lock:
+            job, self.job = self.job, None
+            return job
+
+    def replaced(self):
+        with self.lock:
+            return self.job is not None
+
+    def on_lost(self):
+        self.lost = True
+
+    async def search(self):
+        """Zoekt lasers in de buurt. Een verbonden laser zendt niets uit; die zetten we er zelf bij."""
+        self.report("Laser zoeken...", "bezig")
+        seen = await BleakScanner.discover(timeout=6, return_adv=True)
+        lasers = [{"naam": d.name or a.local_name, "adres": d.address, "sterkte": a.rssi} for d, a in seen.values()
+                  if (d.name or a.local_name or "").startswith(DEVICE_NAME)]
+        if self.client and not self.lost and all(s["adres"] != self.connected_to for s in lasers):
+            lasers.append({"naam": self.name, "adres": self.connected_to, "sterkte": 0})
+        self.found = sorted(lasers, key=lambda s: -s["sterkte"])
+        return self.found
+
+    async def connect(self, chosen=None):
+        """chosen: {"naam", "adres"}. Anders de laser van de vorige keer, en anders de enige die in de buurt is."""
+        if self.client and not self.lost and (not chosen or chosen["adres"] == self.connected_to):
+            return
+        await self.disconnect()
+        saved = {"naam": DEVICE_NAME, "adres": self.address} if self.address else read_json(LASER_FILE, None)
+        target = chosen or saved
+        if target:
+            self.report("Verbinden...", "bezig")
+            try:
+                return await self.connect_to(target)
+            except (BleakError, TimeoutError):
+                if self.address or chosen or self.ever:
+                    raise                               # tijdens een show niet ook nog gaan zoeken
+        lasers = await self.search()
+        if not lasers:
+            raise RuntimeError("geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?")
+        if len(lasers) > 1:
+            raise RuntimeError("meer lasers gevonden. Kies er een bij Instellen.")
+        self.report("Verbinden...", "bezig")
+        await self.connect_to(lasers[0])
+
+    async def connect_to(self, target):
+        client = LaserClient(target["adres"], on_disconnect=self.on_lost)
+        self.lost = False
+        try:
+            await client.__aenter__()
+            if client.profile_name != "ff00":
+                raise RuntimeError("dit apparaat is niet de laser")
+            reply, raw = await client.query()
+            if not reply.challenge_ok:
+                raise RuntimeError("de laser weigert de verbinding")
+            if (reply.device_type, reply.version) != (1, 2):
+                raise RuntimeError(f"type {reply.device_type} versie {reply.version} wordt niet ondersteund")
+        except BaseException:
+            try:
+                await client.__aexit__()
+            except Exception:
+                pass
+            raise
+        self.client, self.is_on, self.ever = client, reply.device_on, True
+        self.name, self.connected_to = target.get("naam") or DEVICE_NAME, target["adres"]
+        if not self.address:
+            write_json(LASER_FILE, {"naam": self.name, "adres": self.connected_to})
+        self.read_size(raw)
+
+    async def search_job(self):
+        """De zoekknop. Een enkele laser verbinden we meteen."""
+        lasers = await self.search()
+        if not lasers:
+            raise RuntimeError("geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?")
+        if not (self.client and not self.lost):
+            if len(lasers) > 1:
+                self.report("Kies hieronder je laser.", "uit")
+                return
+            await self.connect(lasers[0])
+        self.report("Verbonden", "aan" if self.is_on else "uit")
+
+    async def choose_job(self, target):
+        if self.client and self.connected_to != target["adres"] and not self.lost:
+            await self.client.send(OFF)                 # de vorige laser niet aan laten staan
+        await self.connect(target)
+        self.report("Verbonden", "aan" if self.is_on else "uit")
+
+    def read_size(self, raw):
+        settings = parse_device_state(raw).settings
+        if settings:
+            self.size = settings.display_size
+        return settings
+
+    async def set_size(self, size):
+        """Verandert alleen het formaat; de andere instellingen gaan ongewijzigd terug."""
+        _, raw = await self.client.query()
+        settings = self.read_size(raw)
+        if settings is None:
+            raise RuntimeError("de laser gaf zijn instellingen niet door")
+        before = settings.display_size
+        await self.client.send(settings_with(settings, display_size=size))
+        await asyncio.sleep(0.5)
+        _, raw = await self.client.query()
+        after = self.read_size(raw)
+        if after is None or after.display_size != size:
+            raise RuntimeError("de laser heeft het formaat niet overgenomen")
+        self.report(f"Projectieformaat van {before} naar {size}", "aan" if self.is_on else "uit")
+
+    async def resize_if_asked(self):
+        size, self.want_size = self.want_size, None
+        if size is not None:
+            try:
+                await self.set_size(size)
+            except Exception as error:
+                self.report(f"Formaat aanpassen lukt niet: {error}", "fout")
+
+    async def film(self, scenes, label):
+        """Snelle reeks beeld voor beeld vanaf de computer: trager, maar werkt als de laser de reeks niet snapt."""
+        index = 0
+        while True:
+            scene = scenes[index % len(scenes)]
+            single = Scene(scene.group, scene.picture, 25, scene.channels)
+            if not await self.send_all([scenes_command([single]), enter_command()]):
+                return
+            self.report(f"Aan: {label} (via de computer)", "aan")
+            left = 0.9
+            while left > 0:                    # korte beelden overslaan, zodat het tempo ongeveer klopt
+                left -= scenes[index % len(scenes)].seconds
+                index += 1
+            if not await self.pause(time.monotonic() + 0.35):
+                return
+
+    async def send_calm(self, command):
+        """Net na een animatie heeft de laser het druk: dan wat meer rust tussen de pakketjes. Een getal is een pauze."""
+        if not isinstance(command, str):
+            await asyncio.sleep(command)
+            return
+        self.client.write_delay = 0.04
+        try:
+            await self.client.send(command)
+        finally:
+            self.client.write_delay = 0.03
+
+    async def exit_test(self):
+        """Toont elk cijfer twee keer: na een laseranimatie en na een figuur. Elk cijfer is een andere overgang."""
+        await self.connect()
+        effect = effect_commands("animation", 6, speed=70, clear_playback=False)
+        figure = [scenes_command([Scene(FIGURES["cirkels en spiralen"], 1, 25, figure_channels(60, 60))]), enter_command()]
+        for way in EXIT_WAYS:
+            for name, moving in (("dansende man", effect), ("draaiend figuur", figure)):
+                self.report(f"Test {way} van {len(EXIT_WAYS)}: eerst {name}, dan hoort er een {way} te staan", "bezig")
+                for command in [ON, *moving]:
+                    await self.client.send(command)
+                if not await self.pause(time.monotonic() + 2.5):
+                    return
+                frame = cue_commands(show.frame(0, str(way), text_points(str(way), "groen", 300)))[0]
+                for command in leave_effect(frame, way, figure[0] if moving is figure else None):
+                    await self.send_calm(command)
+                self.is_on, self.mode = True, None
+                if not await self.pause(time.monotonic() + 2.5):
+                    return
+        await self.client.send(OFF)
+        self.is_on = False
+        self.report("Test klaar. Kies bij Instellen welk cijfer je twee keer zag.", "uit")
+
+    async def transmit(self, command):
+        """Verstuurt een opdracht, en slaat het kiezen van de tekenstand over als we daar al in staan."""
+        if command == SELECT_DRAW and self.mode == 8:
+            return
+        if self.mode in EFFECT_MODES and command.startswith("F0F1F2F3"):
+            figures = self.figures if self.mode == 7 else None
+            self.mode = None
+            for step in leave_effect(command, figures=figures):
+                await self.send_calm(step)
+            self.is_on, self.mode, self.confirm = True, 8, 2
+            return
+        await self.client.send(command)
+        if command.startswith("D0D1D2D3"):
+            self.figures = command
+        if command == ON:
+            self.is_on, self.mode = True, None
+        elif command.startswith("C0C1C2C3"):
+            self.mode = int(command[8:10], 16)
+
+    async def auto(self, steps, live, beat):
+        """Wisselt beelden op de maat. live en beat mogen tijdens het draaien veranderen."""
+        await self.connect()
+        if not self.is_on:
+            await self.transmit(ON)
+        previous, shown, index, version = None, None, 0, live.get("versie")
+        while True:
+            if beat["willekeurig"] and len(steps) > 1:
+                step = random.choice([s for s in steps if s is not previous])
+            else:
+                step = steps[index % len(steps)]
+                index += 1
+            previous = step
+            interval = beat["tellen"] * 60 / beat["bpm"]
+            built = live.get("versie")
+            cue = live_cue(step, live, room=max(1.5, interval))
+            commands = [c for c in cue_commands(cue) if not (c == SELECT_DRAW and self.mode == 8)]
+            # Figuren verschijnen al bij de eerste opdracht, tekeningen iets na de laatste.
+            lead = show.command_seconds(commands[0]) if cue.kind == show.BUILTIN else show.cue_seconds(commands) + 0.2
+            if self.mode in EFFECT_MODES and cue.kind in (show.FRAME, show.BLACKOUT):
+                lead += max(0, leave_extra(commands[0], self.figures if self.mode == 7 else None))
+            earliest = time.monotonic() + show.COMMAND_GAP_SECONDS + lead
+            count = math.ceil((earliest - beat["nul"]) / interval)
+            until = beat["nul"] + count * interval - lead
+            while time.monotonic() < until:
+                if not await self.pause(min(until, time.monotonic() + 0.1)):
+                    return
+                if self.want_size is not None and until - time.monotonic() > 1.8:
+                    await self.resize_if_asked()
+                if shown and live.get("versie") != version:
+                    again = cue_commands(live_cue(shown, live))
+                    if until - time.monotonic() < show.cue_seconds(again) + 0.7:
+                        continue               # te kort voor de volgende wissel, die krijgt de aanpassing ook
+                    version = live.get("versie")
+                    for command in again:
+                        await self.transmit(command)
+            if live.get("versie") != built:         # intussen iets aangepast: volgend beeld opnieuw opbouwen
+                version = live.get("versie")
+                commands = [c for c in cue_commands(live_cue(step, live, room=max(1.5, interval)))
+                            if not (c == SELECT_DRAW and self.mode == 8)]
+            shown = step
+            for command in commands:
+                await self.transmit(command)
+            self.report(f"Op de maat ({beat['bpm']:.0f} BPM): {cue.label}", "aan")
+
+    async def pause(self, until):
+        """Wacht tot een moment op time.monotonic(). False als er een nieuwe opdracht is."""
+        while (left := until - time.monotonic()) > 0:
+            if self.replaced():
+                return False
+            if self.lost:
+                raise RuntimeError("verbinding verbroken")
+            if self.want_size is not None and left > 1.8:
+                await self.resize_if_asked()
+            await asyncio.sleep(max(0, min(until - time.monotonic(), 0.05)))
+        return not self.replaced()
+
+    async def send_all(self, commands):
+        """False als een nieuwe opdracht ertussen kwam."""
+        await self.connect()
+        for command in ([] if self.is_on else [ON]) + commands:
+            if self.replaced():
+                return False
+            await self.transmit(command)
+        return True
+
+    async def party(self, seconds, end=None):
+        """Wisselende figuren, tot er een nieuwe opdracht komt of tot moment `end`."""
+        name = None
+        while end is None or end - time.monotonic() > 5:
+            name, commands = party_look(name)
+            if not await self.send_all(commands):
+                return False
+            if end is None:
+                self.report(f"Feestshow: {name}", "aan")
+            until = time.monotonic() + seconds
+            if not await self.pause(until if end is None else min(until, end)):
+                return False
+        return True
+
+    async def play(self, cues, midnight, title, party_seconds=0, repeat=0, end=0):
+        """repeat: na zoveel seconden begint alles opnieuw (0 = een keer). end: tijdstip waarop het klaar is.
+        """
+        while await self.play_once(cues, midnight, title, party_seconds, end) and repeat:
+            midnight += repeat
+            party_seconds = 0
+
+    async def play_once(self, cues, midnight, title, party_seconds, end):
+        """midnight op time.time(). Bij een verbroken verbinding gaat de show verder waar hij hoort te zijn.
+
+        False als er een nieuwe opdracht kwam.
+        """
+        zero = time.monotonic() + midnight - time.time()
+        start = zero + cues[0].send_start - 2
+        clock = dt.datetime.fromtimestamp(midnight + cues[0].at).strftime("%H:%M:%S")
+        if time.monotonic() < start:
+            self.report(f"{title} staat klaar en begint om {clock}. Een andere knop stopt hem.", "bezig")
+        waiting = complete = True
+        todo = list(cues)
+        while todo:
+            try:
+                await self.connect()
+                if waiting:
+                    if party_seconds and not await self.party(party_seconds, start):
+                        return False
+                    if not await self.pause(start):
+                        return False
+                    zero = time.monotonic() + midnight - time.time()   # klok nog een keer gelijkzetten
+                    waiting = False
+                if not self.is_on:
+                    await self.transmit(ON)
+                while todo:
+                    cue = todo[0]
+                    lands = time.monotonic() - zero + cue.seconds
+                    # Te laat pas overslaan als het ook het volgende beeld in de weg zit; zo start een show direct.
+                    if lands > cue.at + 0.5 and len(todo) > 1 and lands > todo[1].send_start - 0.3:
+                        todo.pop(0)          # te laat voor dit beeld
+                        complete = True
+                        continue
+                    if not await self.pause(zero + cue.send_start):
+                        return False
+                    for command in full_commands(cue) if complete else cue.commands:
+                        await self.transmit(command)
+                    complete = False
+                    todo.pop(0)
+                    if self.confirm and self.mode == 8 and not (cue.cnf and any(cue.cnf)):
+                        # Voor de zekerheid: anders blijft bij een gemiste opdracht de hele rest van de show hangen.
+                        until = time.monotonic() - zero + 0.9
+                        if (todo[0].send_start if todo else end) > until:
+                            await self.transmit(select(8, speed=51))
+                            self.confirm -= 1
+                    clock = f" {show.when(cue.at)[1:-3]}" if title == "Aftelshow" else ""
+                    self.report(f"{title}{clock}: {cue.label}", "aan")
+                if not await self.pause(zero + end):
+                    return False
+            except Exception as error:
+                await self.disconnect()
+                complete = True
+                self.report(f"Verbinding hapert ({type(error).__name__}), opnieuw proberen...", "fout")
+                until = time.monotonic() + 1.5
+                while time.monotonic() < until:
+                    if self.replaced():
+                        return False
+                    await asyncio.sleep(0.05)
+        self.report(f"{title} klaar. Het laatste beeld blijft staan.", "aan")
+        return True
+
+    async def disconnect(self):
+        client, self.client, self.mode = self.client, None, None
+        if client:
+            try:
+                await client.__aexit__()
+            except Exception:
+                pass
+
+    async def execute(self, label, commands):
+        if commands is None and self.quit and not self.client and not self.ever:
+            return                                      # nooit verbonden geweest: er valt niets uit te zetten
+        if not callable(commands):
+            await self.connect()
+        if commands is None:
+            await self.client.send(OFF)
+            self.is_on, self.mode = False, None
+            self.report("Uit-opdracht verstuurd. Controleer de muur.", "uit")
+            return
+        if callable(commands):
+            self.in_show = True
+            keep_awake(True)
+            try:
+                await commands(self)
+            finally:
+                keep_awake(False)
+                self.in_show = False
+            return
+        self.report(f"Versturen: {label}", "bezig")
+        if commands and not await self.send_all(commands):
+            return
+        if self.lost:
+            raise RuntimeError("verbinding verbroken")
+        self.report(f"Aan: {label}" if commands else "Verbonden", "aan" if self.is_on else "uit")
+
+    async def loop(self):
+        while True:
+            job = self.take()
+            if job:
+                try:
+                    await self.execute(*job)
+                except Exception as error:
+                    await self.disconnect()
+                    self.is_on = False
+                    prefix = "UIT IS NIET GELUKT, gebruik de knop op de laser. " if job[1] is None else ""
+                    reason = ("geen antwoord. Is de laser aan en staat bluetooth op je telefoon uit?"
+                              if isinstance(error, TimeoutError) else str(error) or type(error).__name__)
+                    self.report(f"{prefix}Fout: {reason}", "fout")
+                    if self.quit:
+                        return
+            elif self.quit:
+                await self.disconnect()
+                self.report("", "klaar")
+                return
+            elif self.lost and self.client:
+                await self.disconnect()
+                self.report("Verbinding verbroken. De laser kan nog aan staan.", "fout")
+            else:
+                if self.want_size is not None and self.client:
+                    await self.resize_if_asked()
+                await asyncio.sleep(0.05)
+
+
+# ---------------------------------------------------------------- opslag en namen
+
+SHOW_DIR = ROOT / "shows_eigen"
+NAMES = ROOT / "eigen_namen.json"
+LANGUAGE_FILE = ROOT / "eigen_taal.json"
+EXIT_FILE = ROOT / "eigen_overgang3.json"
+PHOTOS = ROOT / "eigen_fotos"
+THUMBS = ROOT / "thumbs"
+EXTRA = ROOT / "lightelf_laser" / "custom_components" / "lightelf_laser"     # plaatjes, los te downloaden
+# Opgezocht op de laser zelf: nummer -> (naam, plaatje uit de vergelijkbare set van het andere project).
+ANIMATIONS = {1: ("bliksem", 2), 2: ("adelaar op tak", 21), 3: ("leeuw met vleugels", 19), 4: ("vliegtuig", 46),
+              5: ("tulp gaat open", 6), 6: ("dansende man", 49), 7: ("rennende panter", None)}
+GROUP_FILES = {"lijnen": "Line", "cirkels en spiralen": "Arc", "grote stippen": "Bright", "stippen": "Dot",
+               "kerst": "Christmas"}
+
+
+def default_names():
+    names = {f"effect:animaties:{n}": {"naam": name, "foto": photo} for n, (name, photo) in ANIMATIONS.items()}
+    names["effect:lijnen:5"] = {"naam": "dansende golf", "foto": None}
+    return names
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError):
+        path.replace(path.with_suffix(".kapot.json"))
+        return default
+
+
+def write_json(path, data):
+    path.parent.mkdir(exist_ok=True)
+    temporary = path.with_suffix(".tijdelijk")
+    temporary.write_text(json.dumps(data), encoding="utf-8")
+    temporary.replace(path)
+
+
+def safe_name(name):
+    name = re.sub(r"[^\w .()-]", "", str(name)).strip(" .")[:80]
+    if not name:
+        raise ValueError("Geef een naam met letters of cijfers.")
+    return name
+
+
+def reading_time(text, tempo=1.0):
+    """Seconden om een beeld rustig te lezen."""
+    return round(max(2.5, 1.6 + 0.11 * len(text)) * tempo, 1)
+
+
+def sing_text(text, capitals):
+    """Maakt tekst tekenbaar: gewone aanhalingstekens, geen accenten, geen muzieknoten."""
+    text = str(text).translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-",
+                                              "\u2014": "-", "\u2026": "..."}))
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if " " <= c <= "~")
+    text = " ".join(text.split())
+    return text.upper() if capitals else text
+
+
+def card_need(points):
+    """Seconden die het vorige beeld minstens moet blijven staan om dit beeld te kunnen versturen."""
+    writes = math.ceil((5 * points + 26) / 20)
+    return writes * 0.032 + show.COMMAND_GAP_SECONDS + show.MIN_SLACK_SECONDS + 0.04
+
+
+@lru_cache(maxsize=20000)
+def points_needed(text, coarse):
+    """Het kleinste aantal laserpunten waarmee deze tekst leesbaar te tekenen is."""
+    return len(text_points(text, "wit", 300, coarse=coarse, count_only=True))
+
+
+@lru_cache(maxsize=20000)
+def text_height(text):
+    return text_layout(text, 300)[0]
+
+
+def fit_line(text, length):
+    """Verdeelt een regel over beelden, met zo groot mogelijke letters die op tijd te versturen zijn.
+
+    Geeft [(tekst, aantal punten, grof)].
+    """
+    words = text.split()
+    best = None
+    for smallest, budget, coarse in ((110, 105, False), (85, 125, False), (65, 145, False), (65, 145, True), (50, 158, True)):
+        sizes = {}
+
+        def points(first, last):
+            """Punten van de woorden first tot last, of None als dat niet in een beeld past."""
+            if (first, last) not in sizes:
+                piece = " ".join(words[first:last])
+                alone = last - first == 1
+                fits = alone or text_height(piece) >= smallest
+                count = points_needed(piece, coarse) if fits else 0
+                fits = alone or (fits and count <= budget)
+                sizes[first, last] = min(count, MAX_POINTS) if fits else None
+            return sizes[first, last]
+        # Zo min mogelijk beelden, en die zo gelijk mogelijk van lengte.
+        plan = {0: (0, 0, None)}
+        for last in range(1, len(words) + 1):
+            for first in range(max(0, last - 9), last):
+                if first in plan and points(first, last):
+                    cost = (plan[first][0] + 1, plan[first][1] + len(" ".join(words[first:last])) ** 2, first)
+                    if last not in plan or cost < plan[last]:
+                        plan[last] = cost
+        if len(words) not in plan:
+            continue
+        cards, last = [], len(words)
+        while last:
+            first = plan[last][2]
+            cards.append((" ".join(words[first:last]), points(first, last), coarse))
+            last = first
+        cards.reverse()
+        total = sum(card_need(c[1]) for c in cards)
+        # Past niets echt goed, dan liefst wat op tijd is, en daarna zo min mogelijk gewissel.
+        rank = max(total - length, 0), len(cards)
+        if best is None or rank < best[0]:
+            best = rank, cards
+        if total <= length and (len(cards) == 1 or length / len(cards) >= 1.5):
+            return cards
+    return best[1] if best else [(piece, MAX_POINTS, True) for piece in split_text(text, lambda s: fits_card(s, 300))]
+
+
+def spread_cards(cards, start, length, words):
+    """Wanneer elk beeld van een regel het liefst begint; met woordtijden volgt het zijn eerste woord."""
+    letters = sum(len(c[0]) + 2 for c in cards)
+    moments, done, index = [], 0, 0
+    for text, _points, _coarse in cards:
+        moments.append(words[index][0] if words and index < len(words) else start + length * done / letters)
+        done += len(text) + 2
+        index += len(text.split())
+    moments[0] = start
+    return moments
+
+
+def make_room(blocks):
+    """Schuift krappe beelden iets eerder of later, zodat er geen enkel beeld wegvalt."""
+    wished = [b["t"] for b in blocks]
+    times = wished[:]
+    for i in range(len(blocks) - 2, -1, -1):               # eerst: waar het kan wat eerder beginnen
+        times[i] = max(0, min(times[i], max(times[i + 1] - blocks[i + 1]["nodig"], wished[i] - 0.8)))
+    for i in range(1, len(blocks)):                        # daarna: wat dan nog knelt, wat later
+        times[i] = max(times[i], times[i - 1] + blocks[i]["nodig"])
+    shifted = 0
+    for i, block in enumerate(blocks):
+        end = block.pop("einde")
+        if i + 1 < len(blocks) and (end > times[i + 1] or times[i + 1] - end < 0.6):
+            end = times[i + 1]                             # aansluiten; een flits donker ertussen leest onrustig
+        block["t"] = round(times[i], 3)
+        block["seconden"] = round(max(0.5, end - times[i]), 3)
+        shifted = max(shifted, abs(times[i] - wished[i]))
+    for block in blocks:
+        del block["nodig"]
+    return shifted
+
+
+def cut_show(steps, start):
+    """De show vanaf tijdstip start; het eerste blok kan dus korter worden."""
+    at = 0.0
+    for index, step in enumerate(steps):
+        left = at + step["seconden"] - start
+        if left >= 0.5:
+            rest = json.loads(json.dumps(steps[index:]))
+            rest[0]["seconden"] = min(step["seconden"], left)
+            if left < step["seconden"] - 0.01:
+                rest[0].pop("middernacht", None)
+            return rest, max(at, start)
+        at += step["seconden"]
+    raise ValueError("Daar is de show al voorbij. Zet de streep eerder.")
+
+
+# ---------------------------------------------------------------- server voor het venster
+
+class Control:
+    """Alles wat het venster kan vragen. Elke methode do_... hoort bij een opdracht."""
+
+    def __init__(self, address):
+        self.status = {"tekst": "", "soort": "bezig"}
+        self.laser = Laser(address, self.report)
+        self.live = {"kleur": "eigen", "grootte": 100, "beweging": "eigen", "x": 0, "y": 0, "snelheid": 70,
+                     "muziek": False, "versie": 0}
+        self.via_computer = False
+        self.beat = {"bpm": 120.0, "nul": time.monotonic(), "tellen": 8, "willekeurig": True}
+        self.running = None          # {"nul", "basis"} van de lopende show, voor de streep op de tijdlijn
+        saved = read_json(EXIT_FILE, {}).get("manier")
+        if saved in EXIT_WAYS:
+            exit_way["manier"] = saved
+        self.last_seen = time.monotonic()
+        self.closing = None
+        self.done = threading.Event()
+        self.pages = make_pages()
+
+    def report(self, text, kind):
+        if kind == "klaar":
+            self.done.set()
+        else:
+            self.status = {"tekst": text, "soort": kind}
+
+    # gegevens
+    def do_start(self, _):
+        pages = {name: steps for name, steps in self.pages.items()}
+        shows = self.show_names()
+        current = read_json(OWN_SHOW, {"stappen": [], "muziek": None})
+        if isinstance(current, list):
+            current = {"stappen": current, "muziek": None}
+        music = current.get("muziek")
+        if music and "naam" not in music:        # muziek uit de vorige versie opnieuw kiezen
+            current["muziek"] = None
+        return {"paginas": pages, "raster": read_json(OWN_GRID, []), "show": current, "shows": shows,
+                "namen": {**default_names(), **read_json(NAMES, {})}, "reeksen": list(choreo.SEQUENCES),
+                "strobes": sorted(STROBES), "overgang": exit_way["manier"],
+                "taal": "nl" if read_json(LANGUAGE_FILE, {}).get("taal") == "nl" else "en", "sjablonen": list(SHOWS),
+                "bewegingen": list(MOTIONS), "kleuren": list(COLORS), "tellen": digits(),
+                "iconen": self.pages["Icoontjes"],
+                "vormen": [icon_step(n, s) for n, s in SHAPES.items()], "live": self.live,
+                "fotos": sorted(int(p.stem.split("_")[1]) for p in (EXTRA / "native").glob("animation_*.webp"))}
+
+    def do_punten(self, data):
+        """Lijnen van teksten, voor de voorbeelden."""
+        return {"punten": [step_cue(s, 0).points for s in data["stappen"][:200]]}
+
+    def do_tekst(self, data):
+        tempo, color = float(data.get("tempo", 1)), data["kleur"]
+        if data.get("scroll"):
+            pieces = split_text(data["tekst"], lambda s: len(scroll_a0(s, color)) // 2 <= MAX_SCROLL_BYTES)
+            speed = int(data["snelheid"])
+            return {"stappen": [{"soort": "scroll", "tekst": p, "kleur": color, "snelheid": speed,
+                                 "seconden": round((5 + 0.45 * len(p)) * tempo * 50 / max(15, speed), 1)}
+                                for p in pieces]}
+        if color == "regenboog":
+            raise ValueError("Regenboog werkt alleen bij scrollen.")
+        height = int(data["hoogte"])
+        return {"stappen": [text_step(p, reading_time(p, tempo), color, height, data["beweging"])
+                            for p in split_text(data["tekst"], lambda s: fits_card(s, height))]}
+
+    def do_karaoke(self, data):
+        """Verdeelt regels met tijden over beelden die op tijd te versturen zijn."""
+        colors = [c for c in COLORS if c != "blauw"]
+        blocks = []
+        for number, line in enumerate(data["regels"][:2000]):
+            text = sing_text(line["tekst"], data.get("hoofdletters"))
+            if not text:
+                continue
+            start = float(line["t"])
+            length = max(0.6, min(float(line["einde"]) - start, 3 + 0.25 * len(text)))
+            cards = fit_line(text, length)
+            words = [(float(t), sing_text(w, False)) for t, w in line.get("woorden") or []]
+            moments = spread_cards(cards, start, length, [w for w in words if w[1]])
+            color = colors[number % len(colors)] if data.get("kleuren") else data["kleur"]
+            for (card, points, coarse), begin, end in zip(cards, moments, [*moments[1:], start + length]):
+                block = {**text_step(card, 1, color), "t": begin, "einde": end, "nodig": card_need(points)}
+                if coarse:
+                    block["grof"] = True
+                blocks.append(block)
+        if not blocks:
+            raise ValueError("In dit bestand staat geen tekst die de laser kan tekenen.")
+        blocks.sort(key=lambda b: b["t"])
+        return {"verschoven": round(make_room(blocks), 1), "blokken": blocks}
+
+    def do_svg(self, data):
+        path = ROOT / "tijdelijk.svg"
+        path.write_text(data["svg"], encoding="utf-8")
+        try:
+            points = art.svg_points(str(path), COLORS[data["kleur"]])
+        except Exception as error:
+            raise ValueError(f"Deze SVG lukt niet: {error}") from None
+        finally:
+            path.unlink(missing_ok=True)
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        zoom = 600 / (max(max(xs) - min(xs), max(ys) - min(ys)) or 1)
+        middle = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+        return {"lijnen": [[c, [[(x - middle[0]) * zoom, (y - middle[1]) * zoom] for x, y in line]]
+                           for c, line in points_to_strokes(points)]}
+
+    def do_tekening(self, data):
+        points = drawing_points([(int(c), [(float(x), float(y)) for x, y in line]) for c, line in data["lijnen"]])
+        limit = art.PROJECTOR_LIMIT
+        points = [[max(-limit, min(limit, x)), max(-limit, min(limit, y)), c, f] for x, y, c, f in points]
+        return {"stap": {"soort": "tekening", "naam": str(data.get("naam") or "eigen tekening"), "punten": points,
+                         "kanalen": {str(k): v for k, v in MOTIONS[data["beweging"]].items()}, "seconden": 5}}
+
+    # bewaren
+    def do_bewaar(self, data):
+        if data["stappen"]:
+            check_steps(data["stappen"])
+        write_json(OWN_SHOW, {"stappen": data["stappen"], "muziek": data.get("muziek"),
+                              "naam": data.get("naam"), "vuil": bool(data.get("vuil"))})
+
+    def do_bewaar_als(self, data):
+        check_steps(data["stappen"])
+        name = safe_name(data["naam"])
+        if name in SHOWS:
+            raise ValueError("Deze naam is van een aftelshow. Kies een andere naam.")
+        path = SHOW_DIR / f"{name}.json"
+        if path.exists() and not data.get("vervang"):
+            return {"bestaat": name}
+        write_json(path, {"stappen": data["stappen"], "muziek": data.get("muziek")})
+        return {"naam": name, "shows": self.show_names()}
+
+    def do_verwijder_show(self, data):
+        """Verplaatst een show naar de map prullenbak, zodat een vergissing te herstellen is."""
+        name = safe_name(data["naam"])
+        path, bin_dir = SHOW_DIR / f"{name}.json", SHOW_DIR / "prullenbak"
+        if path.exists():
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            path.replace(bin_dir / f"{name} {time.strftime('%Y%m%d-%H%M%S')}.json")
+        return {"shows": self.show_names()}
+
+    @staticmethod
+    def show_names():
+        return sorted(p.stem for p in SHOW_DIR.glob("*.json")) if SHOW_DIR.is_dir() else []
+
+    def do_open(self, data):
+        if data["naam"] in SHOWS:
+            return {"stappen": SHOWS[data["naam"]](), "muziek": None}
+        show_data = read_json(SHOW_DIR / f"{safe_name(data['naam'])}.json", None)
+        if not show_data:
+            raise ValueError("Deze show is niet te openen.")
+        check_steps(show_data["stappen"])
+        return show_data
+
+    def do_raster(self, data):
+        if data["stappen"]:
+            check_steps(data["stappen"])
+        write_json(OWN_GRID, data["stappen"])
+
+    def do_plaatje(self, data):
+        """Webcamfoto bij een figuur: een strook van 6 beeldjes naast elkaar."""
+        head, _, body = str(data["foto"]).partition(",")
+        if head != "data:image/jpeg;base64" or len(body) > 2_000_000:
+            raise ValueError("Deze foto is niet te bewaren.")
+        key = hashlib.md5(str(data["sleutel"]).encode()).hexdigest()
+        PHOTOS.mkdir(exist_ok=True)
+        for old in PHOTOS.glob(f"{key}-*.jpg"):
+            old.unlink()
+        name = f"{key}-{int(time.time())}"
+        (PHOTOS / f"{name}.jpg").write_bytes(base64.b64decode(body))
+        return {"cam": name}
+
+    def do_namen(self, data):
+        write_json(NAMES, data["namen"])
+
+    # maat
+    def do_op_maat(self, data):
+        return {"stappen": on_beat(data["stappen"], float(data["bpm"]), float(data["eerste"]))}
+
+    def do_automatisch(self, data):
+        levels = Loudness(data["naam"], data["sterkte"])
+        return {"stappen": beat_steps(levels, float(data["bpm"]), float(data["eerste"]))}
+
+    def do_maat(self, data):
+        bpm = float(data["bpm"])
+        if not 40 <= bpm <= 220:
+            raise ValueError("Kies 40 tot 220 BPM.")
+        self.beat.update(bpm=bpm, tellen=max(1, int(data["tellen"])), willekeurig=bool(data["willekeurig"]))
+        if data.get("nul"):
+            self.beat["nul"] = time.monotonic() + float(data["nul"]) - time.time()
+
+    # laser
+    def do_live(self, data):
+        self.live.update({k: data[k] for k in self.live if k in data and k != "versie"})
+        self.live["versie"] += 1
+
+    def do_taal(self, data):
+        write_json(LANGUAGE_FILE, {"taal": "nl" if data["taal"] == "nl" else "en"})
+
+    def do_verbind(self, _):
+        self.running = None
+        self.laser.show("verbinding", [])
+
+    def do_zoek_laser(self, _):
+        self.running = None
+        self.laser.show("zoeken", lambda laser: laser.search_job())
+
+    def do_kies_laser(self, data):
+        target = {"naam": str(data["naam"])[:60], "adres": str(data["adres"])[:60]}
+        self.running = None
+        self.laser.show("kiezen", lambda laser: laser.choose_job(target))
+
+    def do_overgangtest(self, _):
+        self.running = None
+        self.laser.show("overgangtest", lambda laser: laser.exit_test())
+
+    def do_overgang(self, data):
+        way = int(data["manier"])
+        if way not in EXIT_WAYS:
+            raise ValueError("Onbekende manier.")
+        exit_way["manier"] = way
+        write_json(EXIT_FILE, exit_way)
+
+    def do_toon(self, data):
+        self.running = None
+        step = data["stap"]
+        if data.get("live"):
+            cue = live_cue(step, self.live)
+        else:
+            cue = step_cue(step, 0)
+        label = str(data.get("naam") or step_label(step))
+        if step["soort"] == "reeks" and data.get("live") and self.via_computer:
+            scenes = cue.program_scenes
+            self.laser.show(label, lambda laser: laser.film(scenes, label))
+            return
+        commands = cue_commands(cue)
+        if step["soort"] == "effect" and data.get("opnieuw"):
+            # Een lopende laseranimatie neemt een nieuw tempo of formaat pas over als hij opnieuw begint.
+            commands = [*bridge(), *commands]
+        self.laser.show(label, commands)
+
+    def do_via_computer(self, data):
+        self.via_computer = bool(data["aan"])
+
+    def do_uit(self, _):
+        self.running = None
+        self.laser.off()
+
+    def do_donker(self, _):
+        self.running = None
+        self.laser.show("donker", cue_commands(show.blackout(0)))
+
+    def do_auto(self, data):
+        steps = [s for s in data["stappen"] if s.get("naam") not in STROBES]
+        if not steps:
+            raise ValueError("Deze pagina is leeg.")
+        steps_to_cues(steps)
+        self.running = None
+        self.laser.show("op de maat", lambda laser: laser.auto(steps, self.live, self.beat))
+
+    def do_formaat(self, data):
+        """Werkt meteen, ook tijdens een show."""
+        self.laser.want_size = max(10, min(100, int(data["formaat"])))
+        if self.laser.client is None:
+            self.laser.show("verbinding", [])
+
+    def launch(self, title, cues, ready, midnight, seek, end, repeat=0, party=0):
+        kept = {id(c) for c in ready}
+        dropped = [c.label for c in cues if id(c) not in kept and c.kind != show.BLACKOUT]
+        self.running = {"nul": midnight, "basis": seek - cues[0].at, "begin": midnight + ready[0].at, "seek": seek,
+                        "einde": midnight + end, "herhaal": repeat}
+        self.laser.show(title, lambda laser: laser.play(ready, midnight, title, party, repeat=repeat, end=end))
+        return {"show": self.running, "vervallen": dropped}
+
+    def do_speel(self, data):
+        check_steps(data["stappen"])
+        steps, seek = cut_show(data["stappen"], float(data.get("vanaf", 0)))
+        cues = steps_to_cues(steps)
+        ready = prepare_cues(cues)
+        end = cues[-1].at + steps[-1]["seconden"]
+        midnight = time.time() + 0.15 - cues[0].at      # muziek start meteen, het eerste beeld volgt zo snel het kan
+        repeat = sum(s["seconden"] for s in steps) if data.get("herhalen") else 0
+        return self.launch(data.get("titel", "Show"), cues, ready, midnight, seek, end, repeat)
+
+    def do_middernacht(self, data):
+        """oefenen: getal = alleen dat stuk (zoals -15), 'alles' = hele show nu, niets = echt om middernacht."""
+        steps = check_steps(data["stappen"])
+        if not any(s.get("middernacht") for s in steps):
+            raise ValueError("Kies eerst welk blok om 0:00 begint: klik het blok aan en dan op 'Begint om 0:00'.")
+        cues, practice = steps_to_cues(steps), data.get("oefenen")
+        first = float(practice) if practice not in (None, "alles") else None
+        ready = prepare_cues(cues, first)
+        if not ready:
+            raise ValueError("Deze show heeft niets in dat stuk.")
+        begin = cues[0].at if first is None else max(cues[0].at, first)
+        if practice is None:
+            tomorrow = dt.date.today() + dt.timedelta(days=1)
+            midnight = dt.datetime.combine(tomorrow, dt.time()).timestamp()
+        else:
+            midnight = time.time() - ready[0].send_start + 5
+        party = 15 if data.get("feest") and practice is None else 0
+        cues = [c for c in cues if first is None or c.at >= first]
+        result = self.launch("Aftelshow", cues, ready, midnight, 0, steps_to_cues(steps)[-1].at + steps[-1]["seconden"],
+                             party=party)
+        whole = steps_to_cues(steps)[0].at
+        self.running.update(basis=-whole, seek=begin - whole, begin=midnight + begin)
+        return {**result, "show": self.running}
+
+    def do_in_laser(self, data):
+        scenes, skipped = laser_scenes(data["stappen"])
+        if data.get("doen"):
+            self.running = None
+            self.laser.show("programma in de laser", [scenes_command(scenes), enter_command()])
+        return {"beelden": len(scenes), "overgeslagen": len(skipped)}
+
+    def state(self):
+        if self.running and not self.laser.in_show and self.laser.job is None:
+            self.running = None
+        return {**self.status, "aan": self.laser.is_on, "verbonden": self.laser.client is not None and not self.laser.lost,
+                "laser": {"naam": self.laser.name, "adres": self.laser.connected_to, "gevonden": self.laser.found,
+                          "ooit": self.laser.ever},
+                "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
+                "bpm": self.beat["bpm"]}
+
+    # afsluiten
+    def do_dicht(self, _):
+        """Het venster ging dicht. Komt er binnen 4 seconden niets meer binnen, dan sluiten we af."""
+        self.closing = time.monotonic() + 4
+        self.closed_at = time.monotonic()
+
+    def do_stop(self, _):
+        self.closing = 0
+
+    def watch(self):
+        """Wacht op afsluiten, en zet de laser uit als het venster verdwenen is."""
+        warned = False
+        while True:
+            time.sleep(0.25)
+            now = time.monotonic()
+            if self.closing is not None and now >= self.closing:
+                self.laser.close()
+                self.done.wait(25)
+                return
+            gone = now - self.last_seen > 150
+            if gone and not warned and self.laser.is_on and not self.laser.in_show:
+                self.laser.off()
+            warned = gone
+
+
+def make_handler(control, token):
+    picture = {"reeks": (re.compile(r"[a-z_]+"), lambda n: ROOT / "docs" / "library" / f"seq-{n}.png"),
+               "figuur": (re.compile(r"(Line|Arc|Bright|Dot|Christmas)_\d{3}"), lambda n: (THUMBS if THUMBS.is_dir() else EXTRA / "builtin") / f"{n}.png"),
+               "cam": (re.compile(r"[0-9a-f]{32}-\d+"), lambda n: PHOTOS / f"{n}.jpg"),
+               "foto": (re.compile(r"\d{1,3}"), lambda n: EXTRA / "native" / f"animation_{int(n):03d}.webp")}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, body, kind="application/json", status=200, cache=False):
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self, query):
+            """Alleen ons eigen venster kent de sleutel; andere websites komen er niet in."""
+            given = self.headers.get("X-Sleutel") or query.get("s", [""])[0]
+            return secrets.compare_digest(given.encode(), token.encode())
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if not self.allowed(parse_qs(url.query)):
+                return self.reply({"fout": "geen toegang"}, status=403)
+            control.last_seen = time.monotonic()
+            if url.path == "/":
+                control.closing = None
+                return self.reply(PAGE.encode(), "text/html; charset=utf-8")
+            if url.path == "/lucide":
+                path = ROOT / "lucide_iconen.json"
+                return self.reply(path.read_bytes() if path.is_file() else {}, cache=path.is_file())
+            if url.path == "/stand":
+                if control.closing is not None and time.monotonic() > control.closed_at + 1:
+                    control.closing = None       # het venster was alleen ververst
+                return self.reply(control.state())
+            parts = [unquote(p) for p in url.path.strip("/").split("/")]
+            if len(parts) == 2 and parts[0] in picture and picture[parts[0]][0].fullmatch(parts[1]):
+                path = picture[parts[0]][1](parts[1])
+                if path.is_file():
+                    return self.reply(path.read_bytes(), f"image/{path.suffix[1:].replace('jpg', 'jpeg')}", cache=True)
+            if len(parts) == 2 and parts[0] == "muziek":
+                path = SHOW_DIR / "muziek" / safe_name(parts[1])
+                if path.is_file():
+                    return self.reply(path.read_bytes(), "application/octet-stream")
+            return self.reply({"fout": "niet gevonden"}, status=404)
+
+        def do_POST(self):
+            url = urlsplit(self.path)
+            size = int(self.headers.get("Content-Length") or 0)
+            if not self.allowed(parse_qs(url.query)) or size > 700_000_000:
+                self.close_connection = True
+                return self.reply({"fout": "geen toegang"}, status=403)
+            body = self.rfile.read(size)
+            control.last_seen = time.monotonic()
+            try:
+                if url.path.startswith("/muziek/"):
+                    name = safe_name(unquote(url.path[8:]))
+                    (SHOW_DIR / "muziek").mkdir(parents=True, exist_ok=True)
+                    (SHOW_DIR / "muziek" / name).write_bytes(body)
+                    return self.reply({"naam": name})
+                data = json.loads(body or b"{}")
+                action = getattr(control, "do_" + url.path.strip("/"), None)
+                if action is None:
+                    return self.reply({"fout": "onbekende opdracht"}, status=404)
+                return self.reply(action(data) or {})
+            except (ValueError, show.ShowError) as error:
+                return self.reply({"fout": str(error)})
+            except (KeyError, TypeError, IndexError) as error:
+                return self.reply({"fout": f"Er ging iets mis ({type(error).__name__}: {error})."})
+    return Handler
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"      # op Windows zou dat twee programma's tegelijk toestaan
+    daemon_threads = True
+
+
+def open_window(url):
+    """Als los app-venster in Edge of Chrome, anders als tabblad in de gewone browser."""
+    if sys.platform == "win32":
+        folders = [os.environ.get(k, "") for k in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData")]
+        for program in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
+            for folder in folders:
+                if folder and os.path.isfile(os.path.join(folder, program)):
+                    subprocess.Popen([os.path.join(folder, program), f"--app={url}", "--start-maximized"])
+                    return
+    webbrowser.open(url)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--address", default=None, help="bluetooth-adres; zonder dit wordt de laser gezocht")
+    parser.add_argument("--poort", type=int, default=48765)
+    parser.add_argument("--geen-venster", action="store_true")
+    args = parser.parse_args()
+    token = secrets.token_urlsafe(16)
+    control = Control(args.address)
+    try:
+        server = Server(("127.0.0.1", args.poort), make_handler(control, token))
+    except OSError:
+        sys.exit("De laserbediening draait al. Sluit eerst het andere venster (even wachten kan helpen).")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    control.laser.start()
+    control.laser.show("verbinding", [])
+    url = f"http://127.0.0.1:{args.poort}/?s={token}"
+    if sys.stdout:
+        print(f"Laserbediening: {url}\nSluit het venster in de browser om te stoppen (of druk hier op Ctrl+C).", flush=True)
+    if not args.geen_venster:
+        open_window(url)
+    try:
+        control.watch()
+    except KeyboardInterrupt:
+        control.laser.close()
+        control.done.wait(25)
+    server.shutdown()
+
+
+# ---------------------------------------------------------------- scrolltekst
+# Hieronder staat scroll_text.py uit github.com/aderusha/lightelf_laser.
+#
+# MIT License
+#
+# Copyright (c) 2026 LightElf Laser contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+def _x(value: float, width: int = 4) -> str:
+    r = int(round(value))
+    if r < 0:
+        r = 0x8000 | (-r)
+    return ("0000" + format(r, "x"))[-width:]
+
+
+def _m(high: int, low: int) -> int:
+    return ((high << 4) | (low & 0x0F)) & 0xFF
+
+
+def _layout(xys, scale):
+    """Calculate per-char widths, trailing pad chars, and viewport segments."""
+    last = -1
+    widths = []
+    total = 0
+    for stroke in xys:
+        if last != stroke[0]:
+            last = stroke[0]
+            widths.append(stroke[2] * scale)
+            total += stroke[2]
+    pad = []
+    acc = 0
+    for _ in range(9):
+        last += 1
+        pad.append([last, [{"x": total / 2 + 100 + acc, "y": 0, "z": 0}], 200, 200])
+        acc += 200
+        widths.append(200 * scale)
+
+    def wrap(ws, limit):
+        run = 0
+        out = []
+        n = 0
+        a = 0
+        for i in range(len(ws)):
+            if run + ws[i] <= limit:
+                a += 1
+                out.append([n, a])
+                run += ws[i]
+            else:
+                c = run
+                while True:
+                    if c <= limit:
+                        a += 1
+                        out.append([n, a])
+                        run = c + ws[i]
+                        break
+                    if c > limit and c - ws[n] < limit:
+                        a += 1
+                        out.append([n, a])
+                        run += ws[i]
+                        break
+                    c -= ws[n]
+                    run -= ws[n]
+                    n += 1
+                    a -= 1
+        return out
+
+    windows = wrap(widths, 800)
+    se1 = "".join(_x(w[0], 2) for w in windows)
+    se2 = "".join(_x(w[1], 2) for w in windows)
+    return xys + pad, se1, se2, (-acc * scale) / 2
+
+
+def _build_group(xys, time_val, feats, ver=0, solid_color=None):
+    """Port of V(): geometry + per-char metadata for one text group.
+
+    solid_color None -> cycle colors 1..7 per stroke (rainbow); otherwise draw
+    every lit point in that single color index.
+    """
+    if not xys:
+        return None
+    points_total = 0
+    char_count = 0
+    last_char = -1
+    geom = ""
+    ver_hex = _x(ver, 2)
+    char_points = ""
+    char_widths = ""
+    color = 6  # cycles 1..7 per stroke -> rainbow
+    pts_in_char = 0
+    time_hex = _x(int(10 * time_val) if feats.get("textDecimalTime") else int(time_val), 2)
+
+    expanded, se1, se2, offset = _layout(xys, 0.5)
+    for stroke in expanded:
+        if last_char != stroke[0]:
+            last_char = stroke[0]
+            if char_count > 0:
+                char_points += _x(pts_in_char, 2)
+                pts_in_char = 0
+            char_count += 1
+            char_widths += _x(round(0.5 * stroke[2]), 2)
+            if len(stroke[1]) > 1:
+                color += 1
+        if color >= 8:
+            color = 1
+        pts = stroke[1]
+        pts_in_char += len(pts)
+        for ti in range(len(pts)):
+            points_total += 1
+            pt = pts[ti]
+            x_ = round(0.5 * pt["x"] + offset)
+            y_ = round(0.5 * pt["y"])
+            blank = int(pt["z"])
+            col = color if solid_color is None else solid_color
+            if ti == 0:
+                col = 0
+                blank = 1
+            if ti == len(pts) - 1:
+                blank = 1
+            if len(pts) == 1:
+                blank = int(pt["z"])
+            if feats.get("textStopTime") and len(pts) > 1:
+                if col == 0:
+                    blank = 2
+                elif (ti < len(pts) - 1 and int(pts[ti + 1].get("s", 1)) == 0) or ti == len(pts) - 1:
+                    blank = 3
+            if feats.get("cmdNewType"):
+                geom += _x(x_) + _x(y_) + _x(col, 2) + _x(_m(0, blank), 2)
+            else:
+                geom += _x(x_) + _x(y_) + _x(_m(col, blank), 2)
+    char_points += _x(pts_in_char, 2)
+    if points_total == 0:
+        return None
+    return {
+        "cnt": points_total,
+        "charCount": char_count,
+        "cmd": geom,
+        "charWidthCmd": char_widths,
+        "charPointCmd": char_points,
+        "se1": se1,
+        "se2": se2,
+        "ver": ver_hex,
+        "time": time_hex,
+    }
+
+
+def build_a0(groups, feats, ver=0, solid_color=None):
+    """Port of getXysCmdArr(): assemble the full A0...A4 text command."""
+    built = [
+        g
+        for g in (
+            _build_group(grp["xys"], grp.get("time", 5), feats, ver, solid_color)
+            for grp in groups
+        )
+        if g
+    ]
+    if not built:
+        return ""
+    total_pts = sum(g["cnt"] for g in built)
+    total_chars = sum(g["charCount"] for g in built)
+    s = "".join(g["cmd"] for g in built)
+    k = _x(len(built), 2)
+    character_counts = "".join(_x(g["charCount"], 2) for g in built)
+    p = "".join(g["charWidthCmd"] for g in built)
+    d = "".join(g["charPointCmd"] for g in built)
+    g1 = "".join(g["se1"] for g in built)
+    g2 = "".join(g["se2"] for g in built)
+    m = "".join(g["ver"] for g in built)
+    j = "".join(g["time"] for g in built)
+    return (
+        "A0A1A2A3" + _x(total_pts) + _x(total_chars, 2) + s + k + character_counts + p + d + g1 + g2 + m + j + "A4A5A6A7"
+    ).upper()
+
+
+def text_to_xys(text, font_name, unit):
+    """Hershey strokes -> scroll xys: list of [charIdx, [{x,y,z,s}], width, width].
+
+    Each Hershey stroke becomes one xys entry; multi-stroke glyphs share charIdx.
+    Coordinates are in ~2x device space (the layout scales by 0.5). Y flipped (up+).
+    """
+    font = load_font(font_name)
+    xys = []
+    pen_x = 0.0
+    space = 16.0
+    for char_idx, ch in enumerate(text):
+        glyph = font.glyph_for_char(ch)
+        if ch == " " or glyph is None:
+            pen_x += space
+            continue
+        x_off = pen_x - glyph.left
+        for stroke in glyph.strokes:
+            pts = [{"x": (px + x_off) * unit, "y": -py * unit, "z": 0, "s": 1} for (px, py) in simplify(stroke, 0.7)]
+            if len(pts) >= 2:
+                xys.append([char_idx, pts, glyph.width * unit, glyph.width * unit])
+        pen_x += glyph.width if glyph.width > 0 else space
+    # Center the text around x=0; the layout places the trailing gap/pad chars
+    # at total/2 + 100 assuming this. Without
+    # this, long text runs off-screen and only the first chars ever scroll in.
+    half = (pen_x * unit) / 2.0
+    for entry in xys:
+        for pt in entry[1]:
+            pt["x"] -= half
+    return xys
+
+
+def build_scroll_a0(
+    text,
+    font_name,
+    unit,
+    time_val=5,
+    solid_color=None,
+    *,
+    text_stop_time=True,
+    cmd_new_type=False,
+    text_decimal_time=False,
+):
+    """Top-level: build the A0 text command for `text`.
+
+    solid_color None -> rainbow (cycle per stroke); otherwise a single color index.
+    """
+    feats = {
+        "textStopTime": text_stop_time,
+        "cmdNewType": cmd_new_type,
+        "textDecimalTime": text_decimal_time,
+    }
+    xys = text_to_xys(text, font_name, unit)
+    return build_a0([{"xys": xys, "time": time_val}], feats, ver=0, solid_color=solid_color)
+
+
+# ---------------------------------------------------------------- venster (HTML)
+
+PAGE = r'''<!doctype html>
+<html lang="nl"><head><meta charset="utf-8"><title>Laserbediening</title>
+<link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#101318;--vlak:#181d25;--vlak2:#212834;--rand:#313b4a;--tekst:#e9edf3;--zacht:#9aa7b8;--groen:#37d67a;--geel:#ffcc4d;--rood:#e5364b;--blauw:#5aa2ff}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--tekst);font:15px/1.45 "Segoe UI",system-ui,sans-serif;display:grid;grid-template:64px 1fr/168px 1fr;overflow:hidden}
+button,select,input,textarea{font:inherit;color:inherit}
+button{background:var(--vlak2);border:1px solid var(--rand);border-radius:8px;padding:8px 14px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:#5b6b82}button:disabled{opacity:.4;cursor:default}
+button.hoofd{background:var(--groen);border-color:var(--groen);color:#062612;font-weight:600}
+button.aan{border-color:var(--groen);color:var(--groen)}
+:focus-visible{outline:2px solid var(--blauw);outline-offset:2px}
+select,input[type=text],input[type=number],textarea{background:#0c0f13;border:1px solid var(--rand);border-radius:8px;padding:7px 10px}
+input[type=range]{accent-color:var(--groen);width:100%}input[type=checkbox]{accent-color:var(--groen);width:17px;height:17px;vertical-align:-3px}
+label{color:var(--zacht)}label.vink{color:var(--tekst);cursor:pointer}
+header{grid-column:1/3;display:flex;align-items:center;gap:14px;padding:0 16px;background:var(--vlak);border-bottom:1px solid var(--rand)}
+header h1{font-size:17px;margin:0;width:138px}
+#stand{flex:1;display:flex;align-items:center;gap:10px;min-width:0}#stand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#lampje{width:12px;height:12px;border-radius:50%;background:#59657a;flex:none}#lampje.aan{background:var(--groen);box-shadow:0 0 10px var(--groen)}#lampje.fout{background:var(--rood)}#lampje.bezig{background:var(--geel)}
+#uit{background:var(--rood);border-color:var(--rood);color:#fff;font-weight:700;font-size:17px;padding:10px 26px}
+nav{background:var(--vlak);border-right:1px solid var(--rand);padding:12px 10px;display:flex;flex-direction:column;gap:6px}
+nav button{text-align:left;background:none;border-color:transparent;font-size:16px;padding:11px 14px}
+nav.slot button:not([data-s=instellen]){opacity:.35;pointer-events:none}body.slot #donker{opacity:.35;pointer-events:none}body.slot #instellen>*:not(#laserkaart):not(.waarschuwing){opacity:.35;pointer-events:none}#laserlamp{width:12px;height:12px;border-radius:50%;background:#59657a;flex:none}#laserlamp.aan{background:var(--groen)}nav button.aan{background:var(--vlak2);color:var(--tekst);border-color:var(--rand);font-weight:600}
+main{overflow:auto;padding:16px;min-width:0}
+section{display:none;height:100%}section.aan{display:flex;flex-direction:column;gap:14px}
+[hidden]{display:none!important}#talen{display:flex;gap:6px;margin-right:8px}#talen button{padding:6px;line-height:0;opacity:.45;border:2px solid transparent}#talen button.aan{opacity:1;border-color:#35d07f}.bewerkbalk{border-color:#35d07f;margin-bottom:12px}.rij{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.vul{flex:1}
+.kaart{background:var(--vlak);border:1px solid var(--rand);border-radius:12px;padding:14px}
+.kaart h2{font-size:15px;margin:0 0 10px}.uitleg{color:var(--zacht);font-size:14px;margin:0}
+.paginas{display:flex;gap:6px;flex-wrap:wrap}.paginas button{padding:5px 12px;border-radius:99px;font-size:14px}
+.twee{display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:14px;flex:1;min-height:0}
+.zij{display:flex;flex-direction:column;gap:14px;overflow:auto}
+.raster{display:grid;grid-template-columns:repeat(10,minmax(64px,1fr));gap:7px;align-content:start;overflow:auto}
+.vak{position:relative;background:#000;border:1px solid var(--rand);border-radius:9px;padding:4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;color:var(--tekst);min-width:0;white-space:normal}
+.vak canvas{width:100%;aspect-ratio:1;display:block}
+.vak span{font-size:12px;line-height:1.2;height:2.4em;overflow:hidden;text-align:center;color:#c6cfdb;width:100%;overflow-wrap:anywhere}
+.vak kbd{position:absolute;top:4px;left:7px;color:var(--geel);font:600 13px "Segoe UI",sans-serif}
+.vak{border-bottom:3px solid var(--soort,var(--rand))}.vak.aan{border-color:var(--groen);box-shadow:0 0 0 2px var(--groen)}
+.kleuren{display:flex;gap:6px;flex-wrap:wrap}.kleuren button{width:30px;height:30px;padding:0;border-radius:50%;border:2px solid var(--rand)}.kleuren button.aan{border-color:#fff;box-shadow:0 0 0 2px var(--groen)}
+.kleuren button.woord{width:auto;border-radius:99px;padding:0 11px;font-size:13px}
+.veld{margin-bottom:12px}.veld>label{display:flex;justify-content:space-between;margin-bottom:4px;font-size:14px}
+.knoppen{display:flex;gap:6px;flex-wrap:wrap}.knoppen button{padding:5px 11px;font-size:14px}
+#pad{width:100%;height:120px;background:#000;border-radius:8px;cursor:crosshair;touch-action:none}
+#maatlamp{width:16px;height:16px;border-radius:50%;background:#444;display:inline-block}
+#bericht{width:100%;min-height:130px;font-size:19px;resize:vertical}
+#beelden{display:flex;gap:10px;flex-wrap:wrap}.beeld{background:#000;border:1px solid var(--rand);border-radius:9px;padding:6px;text-align:center;font-size:13px;color:var(--zacht)}.beeld{cursor:pointer}.beeld.aan{border-color:var(--groen);box-shadow:0 0 0 2px var(--groen)}.beeld canvas{width:150px;height:110px;display:block}
+.tekenen{display:grid;grid-template-columns:auto minmax(0,1fr) 330px;gap:14px;flex:1;min-height:0}
+#tekenvlak{background:#000;border-radius:12px;border:1px solid var(--rand);width:100%;height:100%;touch-action:none;cursor:default}
+.gereedschap{display:flex;flex-direction:column;gap:6px}.palet{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}.palet .vak span{display:none}
+#rijtje{display:flex;gap:6px;min-height:58px;align-items:center;overflow-x:auto;background:#0c0f13;border-radius:9px;padding:5px 8px}#rijtje canvas{width:48px;height:48px;background:#000;border-radius:6px;cursor:pointer;flex:none}
+#lijnvak{position:relative;overflow-x:scroll;overflow-y:hidden;background:#0b0e12;border:1px solid var(--rand);border-radius:12px;height:276px;flex:none}
+#lijn{position:sticky;left:0;display:block}#lengte{position:absolute;top:0;left:0;height:1px}
+#tijd{font:600 24px Consolas,monospace;min-width:118px}
+.onder{display:grid;grid-template-columns:310px minmax(0,1fr) 270px;gap:14px;flex:1;min-height:260px}.onder>.kaart{overflow:auto}
+#voorbeeld{width:100%;height:150px;background:#000;border-radius:9px}
+#bieb .raster{grid-template-columns:repeat(auto-fill,minmax(74px,1fr));overflow:visible}
+.geest{position:fixed;width:60px;height:60px;background:#000;border:2px solid var(--blauw);border-radius:8px;z-index:9;pointer-events:none;opacity:.9}#menu button:disabled{opacity:.4}#melding{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#2b3443;border:1px solid var(--rand);border-left:5px solid var(--groen);padding:12px 20px;border-radius:10px;max-width:640px;display:none;z-index:9;white-space:pre-line}#melding.fout{border-left-color:var(--rood)}
+dialog{background:var(--vlak);color:var(--tekst);border:1px solid var(--rand);border-radius:14px;max-width:900px;padding:20px}dialog::backdrop{background:#000a}
+#galerij{display:grid;grid-template-columns:repeat(10,1fr);gap:6px;max-height:46vh;overflow:auto}#galerij img{width:100%;border-radius:6px;cursor:pointer;border:2px solid transparent}#galerij img.aan{border-color:var(--groen)}
+#menu{position:fixed;background:var(--vlak2);border:1px solid var(--rand);border-radius:10px;padding:5px;display:none;z-index:8;flex-direction:column}#menu button{border:0;text-align:left}
+.waarschuwing{border-color:#8a6a1c;background:#2a2412}
+@media(max-width:1250px){.onder{grid-template-columns:280px minmax(0,1fr)}.tekenen{grid-template-columns:auto minmax(0,1fr) 270px}.twee{grid-template-columns:minmax(0,1fr) 260px}}
+</style></head><body>
+<header><h1>Laserbediening</h1><div id="stand"><i id="lampje"></i><span id="standtekst" role="status">Starten...</span></div>
+<span id="talen"><button data-t="en" title="English"><svg viewBox="0 0 60 30" width="30" height="20" preserveAspectRatio="none" aria-hidden="true"><path fill="#012169" d="M0 0h60v30H0z"/><path stroke="#fff" stroke-width="6" d="M0 0l60 30M60 0L0 30"/><path stroke="#C8102E" stroke-width="2.4" d="M0 0l60 30M60 0L0 30"/><path stroke="#fff" stroke-width="10" d="M30 0v30M0 15h60"/><path stroke="#C8102E" stroke-width="6" d="M30 0v30M0 15h60"/></svg></button><button data-t="nl" title="Nederlands"><svg viewBox="0 0 3 2" width="30" height="20" aria-hidden="true"><path fill="#AE1C28" d="M0 0h3v.67H0z"/><path fill="#fff" d="M0 .667h3v.667H0z"/><path fill="#21468B" d="M0 1.333h3V2H0z"/></svg></button></span><button id="donker" title="Beeld weg, laser blijft klaar staan (Backspace)">Even donker</button><button id="schermvullend" title="F11">Schermvullend</button><button id="uit">LASER UIT (Esc)</button></header>
+<nav id="nav"><button data-s="live">Live</button><button data-s="tekst">Tekst</button><button data-s="tekenen">Tekenen</button><button data-s="show">Show maken</button><button data-s="instellen">Instellen</button></nav>
+<main>
+<section id="live"><div class="paginas" id="paginas"></div><div class="rij"><p class="uitleg vul" id="paginauitleg"></p><button id="webcam">Foto's maken met webcam...</button></div><label class="vink" id="viavak" hidden><input type="checkbox" id="via"> Laat de computer deze reeksen spelen (trager, maar werkt ook als de laser een reeks niet snapt)</label>
+<div class="twee"><div class="raster" id="raster"></div><div class="zij">
+<div class="kaart"><h2>Aanpassen</h2><div class="veld"><label>Kleur</label><div class="kleuren" id="livekleur"></div></div>
+<div class="veld"><label>Grootte <b id="groottetekst">100%</b></label><input type="range" id="grootte" min="20" max="100" value="100"></div>
+<div class="veld"><label>Beweging</label><div class="knoppen" id="livebeweging"></div></div>
+<div class="veld"><label>Projectieformaat <b class="formaattekst"></b></label><input type="range" class="formaat" min="10" max="100"></div>
+<div class="veld"><label>Plaats (tekst en tekeningen)</label><canvas id="pad"></canvas></div>
+<div class="veld"><label>Snelheid <b id="sneltekst">70</b></label><input type="range" id="snelheid" min="5" max="100" value="70"></div>
+<p><label class="vink"><input type="checkbox" id="mic"> Laseranimaties reageren op geluid</label></p><button id="herstel">Alles terugzetten</button></div>
+<div class="kaart"><h2>Op de maat</h2><div class="rij"><input type="number" id="bpm" min="40" max="220" step="0.1" value="120" style="width:92px" aria-label="BPM"> BPM <i id="maatlamp"></i></div>
+<p><button id="tik" style="width:100%">Tik mee (toets -)</button></p>
+<div class="rij"><label for="tellen">Wissel elke</label><select id="tellen"><option>2<option>4<option selected>8<option>16<option>32</select><label>tellen</label></div>
+<p><label class="vink"><input type="checkbox" id="willekeurig" checked> Willekeurige volgorde</label></p><button class="hoofd" id="auto" style="width:100%">Speel deze pagina</button></div></div></div></section>
+
+<section id="tekst"><div class="kaart rij bewerkbalk" hidden><b></b><span class="vul"></span><button class="hoofd">Opslaan op dezelfde plek</button><button>Annuleren</button></div><div class="kaart"><textarea id="bericht" aria-label="Tekst voor de laser" placeholder="Typ je tekst. Een nieuwe regel wordt een nieuw beeld.">PROOST!
+Gelukkig nieuwjaar</textarea>
+<div class="rij" style="margin-top:12px"><div class="kleuren" id="tekstkleur"></div><label for="tekstbeweging">Beweging</label><select id="tekstbeweging"></select>
+<label>Hoogte</label><input type="range" id="hoogte" min="60" max="300" value="300" style="width:130px"><label>Leestempo</label><select id="tempo"><option value="1.4">rustig<option value="1" selected>normaal<option value="0.75">snel</select></div>
+<div class="rij" style="margin-top:14px"><button class="hoofd" id="toontekst">Toon op de laser (Ctrl+Enter)</button><button id="scrolltekst">Laat scrollen</button><label class="vink"><input type="checkbox" id="herhaaltekst" checked> Blijf herhalen</label><span class="vul"></span><label>Scrollsnelheid</label><input type="range" id="scrollsnel" min="10" max="100" value="50" style="width:110px"><button id="tekstinshow">In show</button><button id="tekstinraster">In mijn raster</button></div></div>
+<div class="kaart vul"><h2>Zo komt het op de muur</h2><p class="uitleg" style="margin-bottom:10px">De tijd per beeld volgt vanzelf uit de lengte van de tekst. Klik een beeld aan om het een eigen kleur, beweging of tijd te geven.</p><div id="beelden"></div><div id="kaart" class="rij" style="margin-top:14px" hidden><b id="kaartnaam"></b><div class="kleuren" id="kaartkleur"></div><label for="kaartbeweging">Beweging</label><select id="kaartbeweging"></select><label for="kaartsec">Seconden</label><input type="number" id="kaartsec" min="1" max="60" step="0.1" style="width:80px"><button id="kaarttoon">Toon dit beeld</button><button id="kaartterug">Weer automatisch</button></div></div></section>
+
+<section id="tekenen"><div class="kaart rij bewerkbalk" hidden><b></b><span class="vul"></span><button class="hoofd">Opslaan op dezelfde plek</button><button>Annuleren</button></div><div class="tekenen"><div class="gereedschap" id="gereedschap"></div>
+<div style="display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0"><div style="flex:1;min-height:220px"><canvas id="tekenvlak"></canvas></div>
+<div class="rij"><button class="hoofd vul" id="toontekening" style="font-size:17px;padding:12px">Toon op de laser (Enter)</button><button id="terug" title="Ctrl+Z of Backspace">&#8592; Vorige</button><button id="verder" title="Ctrl+Y">Volgende &#8594;</button><button id="wis">Alles wissen</button></div>
+<div class="rij"><div class="kleuren" id="penkleur"></div><label for="tekenbeweging">Beweging</label><select id="tekenbeweging"></select><span class="vul"></span><button id="dubbel" title="Ctrl+D">Dupliceren</button><button id="voorwerpweg" title="Delete">Weg</button><button id="svg">SVG openen</button><button id="tekeninginshow">In show</button><button id="tekeninginraster">In mijn raster</button></div></div>
+<div class="zij"><div class="kaart"><div class="rij" style="margin-bottom:10px"><button id="palicoon" class="aan">Icoontjes</button><button id="palvorm">Vormen</button><button id="pallucide" hidden>Lucide</button></div><input type="text" id="zoek" placeholder="Zoek, bijvoorbeeld bier of maan" style="width:100%;margin-bottom:10px" aria-label="Zoek plaatje"><p class="uitleg" id="paluitleg" style="margin-bottom:8px"></p><div class="palet" id="palet"></div></div>
+<div class="kaart"><h2>Achter elkaar</h2><p><label class="vink"><input type="checkbox" id="inrij"> Klik zet plaatjes in de rij</label></p><div id="rijtje"></div>
+<div class="rij" style="margin-top:10px"><button class="hoofd" id="speelrij">Speel rij</button><input type="number" id="rijsec" min="2" max="60" value="3" style="width:66px" aria-label="Seconden per plaatje"><label>sec.</label></div>
+<div class="rij" style="margin-top:8px"><button id="rijtekening">+ Tekening</button><button id="rijleeg">Leeg</button><button id="rijinshow">In show</button></div></div></div></div></section>
+
+<section id="show"><div class="rij"><select id="openshow" style="width:250px" aria-label="Show openen"></select><button id="opslaan" title="Ctrl+S">Opslaan</button><button id="bewaarals">Opslaan als...</button><button id="beheer">Mijn shows...</button><button id="muziek">Muziek kiezen...</button><button id="songknop">Songtekst...</button><span id="muzieknaam" class="uitleg">Nog geen muziek</span><button id="muziekweg" hidden>Muziek weg</button><span class="vul"></span><button id="automatisch" disabled>Automatische show</button></div>
+<div class="rij"><button class="hoofd" id="speel">Speel vanaf streep (spatie)</button><button id="stop">Stop</button><button id="luister" disabled>Alleen luisteren</button><label class="vink"><input type="checkbox" id="herhaalshow"> Herhalen</label><span id="tijd">0:00.0</span><span class="vul"></span>
+<label>BPM</label><input type="number" id="songbpm" step="0.01" style="width:88px" disabled><label>eerste tel</label><input type="number" id="songtel" step="0.01" style="width:80px" disabled><label class="vink"><input type="checkbox" id="vast" checked> Klik vast op maat</label><button id="opmaat" disabled>Alles op maat</button>
+<span style="display:flex;gap:6px;margin-left:auto"><button id="zoomuit" title="Uitzoomen">−</button><button id="zoompas">Hele show</button><button id="zoomin" title="Inzoomen">+</button></span></div>
+<div id="lijnvak" tabindex="0" aria-label="Tijdlijn"><div id="lengte"></div><canvas id="lijn"></canvas></div>
+<div class="onder"><div class="kaart"><h2 id="bloknaam">Geen blok gekozen</h2><canvas id="voorbeeld"></canvas>
+<div class="rij" style="margin-top:10px"><label for="blokbegin">Begint op</label><input type="number" id="blokbegin" min="0" step="0.1" style="width:84px"><label for="bloksec">duurt</label><input type="number" id="bloksec" min="0.5" step="0.1" style="width:88px" ><label>sec.</label></div>
+<div id="blokstijl" style="margin-top:12px" hidden><input type="text" id="bloktekst" maxlength="80" aria-label="Tekst van dit blok" style="width:100%;margin-bottom:8px"><div class="kleuren" id="blokkleur"></div><div class="rij" style="margin-top:8px"><label for="blokbeweging">Beweging</label><select id="blokbeweging"></select></div></div>
+<div class="knoppen" id="blokknoppen" style="margin-top:10px"><button id="bloktoon">Toon op laser</button><button id="blokbewerk">Bewerken</button><button id="blokkopie">Dupliceren</button><button id="blokknip">In tweeen bij streep</button><button id="blokweg">Weg (Delete)</button><button id="bloknul">Begint om 0:00</button></div>
+<p class="uitleg" style="margin-top:12px">Nieuwe beelden komen bij de streep. Sleep blokken naar elke gewenste tijd; lege stukken zijn donker. Rechtsklik voor knippen, kopieren en plakken. Sleep over een leeg stuk om meer blokken te kiezen. Muiswiel zoomt, Shift+muiswiel schuift.</p></div>
+<div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
+<div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Kies welk blok om 0:00 begint. Of open een van de aftelshows hierboven.</p><p><label class="vink"><input type="checkbox" id="feest"> Feestfiguren tot de show begint</label></p>
+<p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor middernacht</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
+
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser.</p><p id="zonderlaser" style="margin:8px 0 0"><button>Verder zonder laser</button></p></div><p class="uitleg">Versie 15 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
+<div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
+<div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
+<div class="kaart"><h2>Afsluiten</h2><p class="uitleg">Zet de laser uit en stopt het programma. Het venster sluiten doet hetzelfde.</p><p><button id="afsluiten">Laser uit en afsluiten</button></p></div><div class="kaart"><h2>Van beweging naar tekst</h2><p class="uitleg">Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van ongeveer een minuut. Je ziet steeds iets bewegen en daarna hoort een cijfer te komen: twee keer 1, twee keer 2, tot en met 5. Klik het laagste cijfer aan dat je allebei de keren goed zag.</p><div class="rij" style="margin-top:10px"><button class="hoofd" id="overgangtest">Test starten</button><span>Ik zag:</span><span id="overgang" style="display:flex;gap:6px"></span></div></div></section>
+</main>
+<div id="melding" role="alert"></div><div id="menu"></div>
+<dialog id="muziekdialoog" style="min-width:520px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p class="uitleg">Nieuwe nummers komen achter het laatste nummer. Je kunt er meer tegelijk kiezen. Je beelden blijven staan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muzieklaatste">Laatste weghalen</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div id="showlijst" style="min-width:560px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button value="nee">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
+<dialog id="songdialoog" style="width:760px"><h2 style="margin-top:0">Songtekst op de muziek</h2><div id="songinvoer"><p class="uitleg" id="songstand"></p><textarea id="songtekst" spellcheck="false" style="width:100%;height:230px;margin:10px 0" aria-label="Songtekst"></textarea>
+<div class="rij"><button id="songopen">Timingbestand openen...</button><button id="songtik">Meetikken op de muziek</button><button id="songlrc">Bewaar als .lrc</button></div>
+<div class="rij" style="margin-top:14px"><div class="kleuren" id="songkleur"></div><label class="vink"><input type="checkbox" id="songwissel"> Elke regel andere kleur</label><label class="vink"><input type="checkbox" id="songhoofd" checked> Hoofdletters (sneller en scherper)</label></div>
+<div class="rij" style="margin-top:10px"><label class="vink"><input type="checkbox" id="songvul" checked> Vul stiltes met feestfiguren</label><label for="songvroeg">Tekst eerder tonen</label><input type="number" id="songvroeg" value="0.3" step="0.1" min="-5" max="5" style="width:80px"><label>sec.</label></div>
+<div class="rij" style="margin-top:16px;justify-content:flex-end"><button id="songdicht">Sluiten</button><button class="hoofd" id="songzet">Zet op de tijdlijn</button></div></div>
+<div id="tikvak" hidden style="text-align:center"><p class="uitleg">Druk op spatie op het moment dat een regel begint. Backspace: een regel terug.</p><p id="tiknu" style="font-size:30px;margin:26px 0 8px;min-height:1.4em"></p><p id="tikstraks" style="font-size:19px;color:var(--zacht);min-height:1.5em"></p><p id="tiktel"></p><button class="hoofd" id="tikhier" style="font-size:20px;padding:16px 40px">Nu (spatie)</button><div class="rij" style="margin-top:20px;justify-content:center"><button id="tikterug">Regel terug</button><button id="tikklaar">Klaar, bewaar de tijden</button><button id="tikstop">Annuleren</button></div></div></dialog>
+<dialog id="camdialoog" style="width:760px"><h2 style="margin-top:0">Foto's bij de knoppen</h2><p class="uitleg">Richt de webcam op de muur, niet in de laser: de straal kan de camera beschadigen. Maak de kamer donker en laat laptop en laser stil staan. Sleep een kader om het beeld op de muur.</p>
+<div style="position:relative;margin:12px 0"><video id="cambeeld" autoplay muted playsinline style="width:100%;background:#000;border-radius:9px;display:block"></video><canvas id="camkader" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none"></canvas></div>
+<div class="rij"><select id="camkeus" aria-label="Camera"></select><label class="vink"><input type="checkbox" id="camalles"> Ook knoppen die al een foto hebben</label><span class="vul"></span><button id="camdicht">Sluiten</button><button class="hoofd" id="camstart">Start deze pagina</button></div><p id="camstand" role="status" style="min-height:1.5em;margin-bottom:0"></p></dialog>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), sleutel=new URLSearchParams(location.search).get("s")||"";
+/* ---- taal: alles staat in het Nederlands in de code en wordt bij het tonen vertaald ---- */
+const WOORDEN=new Map(`Laserbediening|Laser Control
+Tekst|Text
+Tekenen|Draw
+Show maken|Make a show
+Instellen|Settings
+Even donker|Blackout
+Schermvullend|Full screen
+LASER UIT (Esc)|LASER OFF (Esc)
+Laseranimaties|Laser animations
+Laserlijnen|Laser lines
+Feest|Party
+Disco boven|Overhead disco
+Patronen|Patterns
+Meer patronen|More patterns
+Icoontjes|Icons
+Vormen|Shapes
+Teksten|Texts
+Oud en nieuw|New Year's Eve
+Aftelshow Engels|English countdown
+Snelle reeksen|Fast sequences
+Lijnfiguren|Line figures
+Cirkelfiguren|Circle figures
+Stippen|Dots
+Bewegende figuren|Moving figures
+Buiten|Outdoor
+Mijn raster|My grid
+BPM|BPM
+Blijf herhalen|Keep repeating
+De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt|The first show stops after its last image, even if the music goes on
+Elke regel andere kleur|Different color for each line
+Feestfiguren tot de show begint|Party figures until the show starts
+Herhalen|Repeat
+Hoofdletters (sneller en scherper)|Capitals (faster and sharper)
+Klik vast op maat|Snap to beat
+Klik zet plaatjes in de rij|Clicks add images to the row
+Laat de computer deze reeksen spelen (trager, maar werkt ook als de laser een reeks niet snapt)|Let the computer play these sequences (slower, but works if the laser does not understand one)
+Laseranimaties reageren op geluid|Laser animations react to sound
+Ook knoppen die al een foto hebben|Also buttons that already have a photo
+Vul stiltes met feestfiguren|Fill silences with party figures
+Willekeurige volgorde|Random order
+← Vorige|← Previous
+Volgende →|Next →
++ Tekening|+ Drawing
+Aanpassen|Adjust
+Achter elkaar|In a row
+Afsluiten|Quit
+Alleen luisteren|Listen only
+Alles op maat|Align all to beat
+Alles terugzetten|Reset all
+Alles vervangen...|Replace all...
+Alles wissen|Clear all
+Annuleren|Cancel
+Automatische show|Automatic show
+Begint om 0:00|Starts at 0:00
+Begint op|Starts at
+Bewaar als .lrc|Save as .lrc
+Bewaren|Save
+Beweging|Motion
+Bewerken|Edit
+Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van ongeveer een minuut. Je ziet steeds iets bewegen en daarna hoort een cijfer te komen: twee keer 1, twee keer 2, tot en met 5. Klik het laagste cijfer aan dat je allebei de keren goed zag.|Does the laser get stuck when text should follow something that moves? Run this test of about a minute. Each time you see something move, then a number should appear: 1 twice, 2 twice, up to 5. Click the lowest number that you saw correctly both times.
+De tijd per beeld volgt vanzelf uit de lengte van de tekst. Klik een beeld aan om het een eigen kleur, beweging of tijd te geven.|The time per image follows from the length of the text. Click an image to give it its own color, motion or time.
+Druk op spatie op het moment dat een regel begint. Backspace: een regel terug.|Press space at the moment a line starts. Backspace: one line back.
+Dupliceren|Duplicate
+Foto's bij de knoppen|Photos on the buttons
+Foto's maken met webcam...|Take photos with webcam...
+Geen blok gekozen|No block selected
+Geldt voor alles en blijft bewaard in de laser.|Applies to everything and stays saved in the laser.
+Geluid|Sound
+Grootte|Size
+Hele show|Whole show
+Hoogte|Height
+Ik zag:|I saw:
+In mijn raster|To my grid
+In show|Add to show
+In tweeen bij streep|Split at marker
+Kies welk blok om 0:00 begint. Of open een van de aftelshows hierboven.|Choose which block starts at 0:00. Or open one of the countdown shows above.
+Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.|Look at the wall to see what this number shows, give it a name and, if you like, click the picture that looks like it.
+Klaar, bewaar de tijden|Done, save the times
+Klaarzetten voor middernacht|Arm for midnight
+Kleur|Color
+Klik om bij de streep te zetten, of sleep naar de tijdlijn|Click to place at the marker, or drag to the timeline
+Laat scrollen|Scroll
+Laatste weghalen|Remove last
+Laser uit en afsluiten|Laser off and quit
+Leeg|Empty
+Leestempo|Reading pace
+Meetikken op de muziek|Tap along to the music
+Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.|Before and After attach a show to the one that is open now, including the music. The result is a new show; your saved shows do not change.
+Mijn shows|My shows
+Mijn shows...|My shows...
+Mijn speaker loopt achter|My speaker lags by
+Muziek|Music
+Muziek kiezen...|Choose music...
+Muziek weg|Remove music
+Naam en plaatje|Name and picture
+Nieuwe beelden komen bij de streep. Sleep blokken naar elke gewenste tijd; lege stukken zijn donker. Rechtsklik voor knippen, kopieren en plakken. Sleep over een leeg stuk om meer blokken te kiezen. Muiswiel zoomt, Shift+muiswiel schuift.|New images are placed at the marker. Drag blocks to any time you like; empty parts are dark. Right-click to cut, copy and paste. Drag over an empty part to select several blocks. The mouse wheel zooms, Shift+wheel scrolls.
+Nieuwe nummers komen achter het laatste nummer. Je kunt er meer tegelijk kiezen. Je beelden blijven staan.|New songs are added after the last one. You can choose several at once. Your images stay in place.
+Nog geen muziek|No music yet
+Nu (spatie)|Now (space)
+Nummers toevoegen...|Add songs...
+Oefen de laatste 15 tellen|Rehearse the last 15 seconds
+Op de maat|On the beat
+Opslaan|Save
+Opslaan als...|Save as...
+Opslaan op dezelfde plek|Save in the same place
+Plaats (tekst en tekeningen)|Position (text and drawings)
+Projectieformaat|Projection size
+Regel terug|One line back
+Richt de webcam op de muur, niet in de laser: de straal kan de camera beschadigen. Maak de kamer donker en laat laptop en laser stil staan. Sleep een kader om het beeld op de muur.|Point the webcam at the wall, never into the laser: the beam can damage the camera. Darken the room and keep laptop and laser still. Drag a frame around the image on the wall.
+Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.|Never aim at or across people. With smoke, lines and waves must stay at least 3 meters above the floor, also at the back of the room. The Laser off button is not an emergency stop: in danger, pull the plug.
+SVG openen|Open SVG
+Scrollsnelheid|Scroll speed
+Seconden|Seconds
+seconden|seconds
+Show in de laser zelf|Show in the laser itself
+Shows kunnen flitsen. Waarschuw gasten met epilepsie.|Shows can flash. Warn guests with epilepsy.
+Sluiten|Close
+Snelheid|Speed
+Songtekst op de muziek|Lyrics on the music
+Songtekst...|Lyrics...
+Songtekst|Lyrics
+Speel deze pagina|Play this page
+Speel rij|Play row
+Speel vanaf streep (spatie)|Play from marker (space)
+Start deze pagina|Start this page
+Starten...|Start...
+Stop|Stop
+Tekst eerder tonen|Show text earlier by
+Test starten|Start test
+Tik mee (toets -)|Tap along (key -)
+Timingbestand openen...|Open timing file...
+Toon dit beeld|Show this image
+Toon op de laser (Ctrl+Enter)|Show on the laser (Ctrl+Enter)
+Toon op de laser (Enter)|Show on the laser (Enter)
+Toon op laser|Show on laser
+Van beweging naar tekst|From motion to text
+Veilig gebruiken|Use it safely
+Weer automatisch|Back to automatic
+Weg|Remove
+Weg (Delete)|Remove (Delete)
+Wissel elke|Change every
+Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.|Puts the figures from your current show in the laser, which then keeps repeating them by itself. At most 20 images, no text or drawings.
+Zet de laser uit en stopt het programma. Het venster sluiten doet hetzelfde.|Switches the laser off and stops the program. Closing the window does the same.
+Zet in de laser...|Put in the laser...
+Zet op de tijdlijn|Put on the timeline
+Zo komt het op de muur|How it looks on the wall
+duurt|lasts
+eerste tel|first beat
+normaal|normal
+rustig|slow
+snel|fast
+sec.|sec.
+seconden (bluetooth-speaker: vaak 0,2 tot 0,5)|seconds (bluetooth speaker: often 0.2 to 0.5)
+tellen|beats
+Klik een beeld aan, druk op de toets in het vakje of loop erdoor met de pijltjes.|Click an image, press the key shown in the box, or step through with the arrow keys.
+Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.|Moving sheets and waves for above people's heads, with smoke. Aim the whole image upward: never at or across people, at least 3 meters high. Rotating, tilting and moving down are switched off here.
+De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.|The standard set of your laser. See a number without a name? Click it, look at the wall, and right-click to give it a name and picture.
+Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.|Your own collection. Right-click a box to rename or remove it.
+Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.|All in the style of dust devil: the laser moves them by itself.
+Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.|Geometric patterns. Use Motion and Color to make something new each time.
+Alle beelden uit de lange Engelse aftelshow, los te gebruiken.|All images from the long English countdown show, to use separately.
+Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan.|These change up to ten times per second. If a sequence does nothing on your laser, tick the box.
+Seconden per plaatje|Seconds per image
+Show openen|Open show
+Show openen...|Open show...
+Nieuwe lege show|New empty show
+Bewaard:|Saved:
+Tekst van dit blok|Text of this block
+Tekst voor de laser|Text for the laser
+Tijdlijn|Timeline
+Zoek plaatje|Search picture
+Typ je tekst. Een nieuwe regel wordt een nieuw beeld.|Type your text. A new line becomes a new image.
+Zoek, bijvoorbeeld bier of maan|Search, for example beer or moon
+Beeld weg, laser blijft klaar staan (Backspace)|Hide image, laser stays ready (Backspace)
+Ctrl+Z of Backspace|Ctrl+Z or Backspace
+Inzoomen|Zoom in
+Uitzoomen|Zoom out
+Klik om weg te halen|Click to remove
+Ervoor|Before
+Erna|After
+Openen|Open
+Verwijderen|Delete
+Je hebt nog geen shows opgeslagen.|You have not saved any shows yet.
+Knippen (Ctrl+X)|Cut (Ctrl+X)
+Kopieren (Ctrl+C)|Copy (Ctrl+C)
+Hier plakken|Paste here
+Dupliceren (Ctrl+D)|Duplicate (Ctrl+D)
+Wissen (Delete)|Delete (Delete)
+In tweeen knippen|Split in two
+Rek uit tot volgende blok|Stretch to next block
+Begint niet meer om 0:00|No longer starts at 0:00
+Plakken (Ctrl+V)|Paste (Ctrl+V)
+Alles kiezen (Ctrl+A)|Select all (Ctrl+A)
+Naam wijzigen|Rename
+Weghalen|Remove
+Kies muziek om hier de golfvorm te zien|Choose music to see the waveform here
+Dubbelklik hier om een songdeel te benoemen|Double-click here to name a part of the song
+Rustig|Quiet
+Midden|Medium
+Hard|Loud
+Nummer|Song
+Aftellen 10 tot 1|Count down 10 to 1
+Dit vervangt je huidige show. Met Ctrl+Z kun je terug. Doorgaan?|This replaces your current show. You can go back with Ctrl+Z. Continue?
+Je laatste wijzigingen zijn nog niet opgeslagen. Toch een andere show openen?|Your latest changes are not saved yet. Open another show anyway?
+Je songtekst blijft staan. De lege stukken worden gevuld met figuren op de maat; andere blokken verdwijnen. Doorgaan?|Your lyrics stay. The empty parts are filled with figures on the beat; other blocks disappear. Continue?
+De browser kan dit muziekbestand niet lezen. Is het een beveiligd of beschadigd bestand? Een gewone mp3, m4a of wav werkt.|The browser cannot read this music file. Is it protected or damaged? A regular mp3, m4a or wav works.
+De muziek bij deze show is niet gevonden. Kies het nummer opnieuw.|The music for this show was not found. Choose the song again.
+De muziek kon niet worden opgeslagen. Er is niets veranderd.|The music could not be saved. Nothing has changed.
+De muziek van een van de shows is niet gevonden. Er is niets veranderd.|The music of one of the shows was not found. Nothing has changed.
+De show is nog leeg.|The show is still empty.
+De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.|The show is armed. Keep this window open and do not use other buttons.
+Deze pagina heeft al getekende voorbeelden. Kies bijvoorbeeld Laseranimaties of Bewegende figuren.|This page already has drawn previews. Choose Laser animations or Moving figures, for example.
+Dit is een vast figuur van de laser. Sleep een ander figuur op deze plek.|This is a built-in figure of the laser. Drag another figure to this place.
+Er loopt al een show.|A show is already running.
+Het programma op de computer reageert niet. Start het opnieuw.|The program on the computer is not responding. Restart it.
+In je eigen raster gezet.|Added to your own grid.
+Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.|Built-in figures only support white, red, green, blue and purple.
+Je show is nog leeg. Klik onderaan beelden aan.|Your show is still empty. Click images at the bottom.
+Kopieer of knip eerst een blok.|Copy or cut a block first.
+Laat hier muziek of een .lrc, .srt of .vtt bestand vallen.|Drop music or an .lrc, .srt or .vtt file here.
+Opgeslagen op dezelfde plek in je show.|Saved in the same place in your show.
+Samen is dit langer dan 60 minuten. Dat is te lang voor een show met muziek.|Together this is longer than 60 minutes. That is too long for a show with music.
+Samen is dit langer dan 60 minuten. Dat is te lang.|Together this is longer than 60 minutes. That is too long.
+Shows samenvoegen...|Joining shows...
+Typ eerst een tekst.|Type a text first.
+Zet de streep eerst midden in een blok.|Put the marker in the middle of a block first.
+Zet eerst plaatjes in de rij.|Add images to the row first.
+Naam onder het vakje:|Name under the box:
+Naam van je show:|Name of your show:
+Nieuwe naam (leeg maken haalt het weg):|New name (empty removes it):
+Naam van dit songdeel, zoals Intro of Refrein:|Name of this part, such as Intro or Chorus:
+mijn tekening|my drawing
+eigen tekening|own drawing
+Bezig met laden...|Loading...
+Dit bestand is niet te lezen|This file cannot be read
+Geen contact met het programma. Start het opnieuw.|No contact with the program. Restart it.
+Muziek laden...|Loading music...
+Nummers samenvoegen...|Joining songs...
+Regenboog werkt alleen bij scrollen.|Rainbow only works when scrolling.
+Regenboog werkt alleen bij Scrollen.|Rainbow only works when scrolling.
+Gestopt: de laser reageerde niet. Wat al gelukt was, is bewaard.|Stopped: the laser did not respond. What succeeded is saved.
+Geef toestemming voor de camera (icoon in de adresbalk of venstertitel) en open dit opnieuw.|Allow the camera (icon in the address bar or window title) and open this again.
+Geen webcam gevonden, of hij is al in gebruik door een ander programma.|No webcam found, or another program is using it.
+Klaar|Ready
+Dit was de laatste regel.|That was the last line.
+(wacht op de eerste regel)|(waiting for the first line)
+Open een timingbestand (.lrc, .srt of .vtt), of plak hier de tekst van je nummer.|Open a timing file (.lrc, .srt or .vtt), or paste the lyrics of your song here.
+Deze tekst is te lang voor een beeld.|This text is too long for one image.
+Teken eerst iets, of open een SVG.|Draw something first, or open an SVG.
+Te veel losse lijnen voor de laser. Maak de tekening eenvoudiger.|Too many separate lines for the laser. Simplify the drawing.
+Dit nummer is te kort om een show van te maken.|This song is too short to make a show from.
+Verbinden...|Connecting...
+Verbonden|Connected
+dit apparaat is niet de laser|this device is not the laser
+de laser weigert de verbinding|the laser refuses the connection
+de laser gaf zijn instellingen niet door|the laser did not report its settings
+de laser heeft het formaat niet overgenomen|the laser did not accept the size
+verbinding verbroken|connection lost
+geen antwoord. Is de laser aan en staat bluetooth op je telefoon uit?|no answer. Is the laser on, and is bluetooth on your phone off?
+Test klaar. Kies bij Instellen welk cijfer je twee keer zag.|Test done. In Settings, choose the number you saw twice.
+Uit-opdracht verstuurd. Controleer de muur.|Off command sent. Check the wall.
+Verbinding verbroken. De laser kan nog aan staan.|Connection lost. The laser may still be on.
+Geef een naam met letters of cijfers.|Enter a name with letters or digits.
+Daar is de show al voorbij. Zet de streep eerder.|The show has already ended there. Move the marker earlier.
+In dit bestand staat geen tekst die de laser kan tekenen.|This file has no text that the laser can draw.
+Deze naam is van een aftelshow. Kies een andere naam.|This name belongs to a countdown show. Choose another name.
+Deze show is niet te openen.|This show cannot be opened.
+Deze foto is niet te bewaren.|This photo cannot be saved.
+Kies 40 tot 220 BPM.|Choose 40 to 220 BPM.
+Deze pagina is leeg.|This page is empty.
+Kies eerst welk blok om 0:00 begint: klik het blok aan en dan op 'Begint om 0:00'.|First choose which block starts at 0:00: click the block, then 'Starts at 0:00'.
+Deze show heeft niets in dat stuk.|This show has nothing in that part.
+Donker|Dark
+donker|dark
+Show|Show
+Rij|Row
+Aftelshow|Countdown
+kort, Nederlands (vanaf 1 minuut ervoor)|short, Dutch (from 1 minute before)
+lang, Engels, uit de repo (vanaf 10 minuten ervoor)|long, English, from the repo (from 10 minutes before)
+geen|none
+eigen|own
+draaien|rotate
+munt|coin
+kantelen|tilt
+zoomen|zoom
+golven|waves
+rood|red
+groen|green
+blauw|blue
+geel|yellow
+cyaan|cyan
+paars|purple
+wit|white
+regenboog|rainbow
+dansende man|dancing man
+draaiend figuur|rotating figure
+adelaar op tak|eagle on branch
+leeuw met vleugels|winged lion
+tulp gaat open|tulip opens
+rennende panter|running panther
+paarse wervelwind|purple whirlwind
+gekleurde wervelwind|colored whirlwind
+draaikolk|whirlpool
+wilde draaikolk|wild whirlpool
+spiraal|spiral
+zwevende spiraal|floating spiral
+kantelende spiraal|tilting spiral
+regenboogring|rainbow ring
+dansende ring|dancing ring
+vliegende ring|flying ring
+wiebelring|wobble ring
+zaagblad|saw blade
+scherven|shards
+scherven op reis|traveling shards
+zonnester|sunstar
+knipperbloem|blinking flower
+bloemblad|petal
+tuimelbloem|tumbling flower
+bloemenmolen|flower mill
+acht cirkels|eight circles
+dansende cirkels|dancing circles
+sterschild|star shield
+muziekmunt|music coin
+kloppend hart|beating heart
+draaiend hart|spinning heart
+pijltjeskring|ring of arrows
+bogen|arcs
+stralen|rays
+snelle stralen|fast rays
+tuimelstralen|tumbling rays
+vijf stralen|five rays
+ventilator|fan
+windmolen|windmill
+grote windmolen|big windmill
+ninjaster|ninja star
+ninjaster op reis|traveling ninja star
+twaalfpuntster|twelve-point star
+tuimelvierkant|tumbling square
+draaiend vierkant|spinning square
+achthoektunnel|octagon tunnel
+losse balken|loose bars
+zandloper|hourglass
+vier blokjes|four blocks
+kruislicht|cross light
+ster en bloem|star and flower
+molen en ster|mill and star
+ring en spiraal|ring and spiral
+draaiende kubus|spinning cube
+zeshoektunnel|hexagon tunnel
+golvend vlak|waving sheet
+golvend vlak snel|waving sheet fast
+rode golf|red wave
+stromende kleuren|flowing colors
+golf van kleuren|wave of colors
+zwevend vlak|floating sheet
+slang|snake
+snelle slang|fast snake
+rustige slang|slow snake
+dansende golf|dancing wave
+lopende strepen|running stripes
+parelsnoer|string of pearls
+golvende parels|waving pearls
+rij spiralen|row of spirals
+tralies|bars
+golvende tralies|waving bars
+blokjestrein|block train
+lijn|line
+golf|wave
+dubbele golf|double wave
+gekruiste golf|crossed wave
+drie golven|three waves
+twee lijnen|two lines
+drie lijnen|three lines
+onderbroken lijn|dashed line
+zaagtand|sawtooth
+waaier omhoog|fan upward
+tunnel boven|tunnel above
+vingers|fingers
+brede vingers|wide fingers
+dubbele waaier|double fan
+kruisende beams|crossing beams
+zoeklichten|searchlights
+lichtpoort|light gate
+dubbele helix|double helix
+schuin vlak|slanted sheet
+zeester|starfish
+kleine spiraal|small spiral
+vlinder|butterfly
+vier punten|four points
+strik|bow
+vierkanten in elkaar|nested squares
+driehoeken in elkaar|nested triangles
+vijfhoektunnel|pentagon tunnel
+regenboogtunnel|rainbow tunnel
+zon|sun
+dubbele zon|double sun
+molen met bogen|mill with arcs
+sterrenkrans|wreath of stars
+ringenkrans|wreath of rings
+ovalenkruis|cross of ovals
+blokkenkrans|wreath of blocks
+zigzagring|zigzag ring
+lachen|laughing
+knipoog|wink
+verliefd|in love
+verdrietig|sad
+verbaasd|surprised
+tong uit|tongue out
+hart|heart
+ster|star
+proost|cheers
+vuurwerk|fireworks
+vuurpijl|rocket
+twaalf uur|twelve o'clock
+taart|cake
+cadeau|gift
+kerstboom|Christmas tree
+sneeuwvlok|snowflake
+muzieknoot|music note
+bliksem|lightning
+danser|dancer
+kersen|cherries
+doodshoofd|skull
+luidspreker|speaker
+stel|couple
+mensen|people
+handen|hands
+oog|eye
+vraagteken|question mark
+uitroepteken|exclamation mark
+metronoom|metronome
+glitters|sparkles
+vogels|birds
+schater|roaring laugh
+schrik|fright
+rustig gezicht|calm face
+duizelig|dizzy
+lippen|lips
+masker|mask
+zonnebril|sunglasses
+kroon|crown
+diamant|diamond
+hart met pijl|heart with arrow
+kersenhart|cherry heart
+hart in handen|heart in hands
+glas bier|glass of beer
+ballon|balloon
+luchtballon|hot air balloon
+doos met strik|box with bow
+kaars|candle
+fakkel|torch
+vlam|flame
+kampvuur|campfire
+peper|pepper
+gebakje|cupcake
+bord met bestek|plate and cutlery
+ijsblokje|ice cube
+discobal|disco ball
+dansvloer|dance floor
+sambadanser|samba dancer
+poserende danser|posing dancer
+zanger|singer
+microfoon|microphone
+koptelefoon|headphones
+plaat|record
+draaitafels|turntables
+geluidsinstallatie|sound system
+drumstel|drum kit
+trommel|drum
+drumstokken|drumsticks
+megafoon|megaphone
+cassettebandje|cassette tape
+publiek|crowd
+omhelzing|hug
+handdruk|handshake
+gevouwen handen|folded hands
+vredesteken|peace sign
+waarschuwing|warning
+niet roken|no smoking
+klavertje|clover
+dobbelsteen|dice
+spelcomputer|game controller
+dartbord|dartboard
+voetbal|football
+basketbal|basketball
+honkbal|baseball
+boksring|boxing ring
+fiets|bicycle
+raceauto|race car
+auto|car
+lage auto|lowrider
+vliegtuig|airplane
+papieren vliegtuig|paper plane
+cruiseschip|cruise ship
+stoomtrein|steam train
+weg|road
+anker|anchor
+zwemmer|swimmer
+hardloper|runner
+wereldbol|globe
+eiffeltoren|Eiffel Tower
+klokkentoren|clock tower
+tempel|temple
+sprookjeskasteel|fairy-tale castle
+huis|house
+deur|door
+slapen|sleep
+maan|moon
+wolk|cloud
+onweerswolk|thundercloud
+vallende ster|shooting star
+zonsondergang|sunset
+sneeuwkristal|snow crystal
+palmboom|palm tree
+blad|leaf
+kiemplantje|seedling
+toekan|toucan
+leeuw|lion
+vleermuis|bat
+spook|ghost
+skelet|skeleton
+grafsteen|gravestone
+spinnenweb|spider web
+vleugels|wings
+superheld|superhero
+helm|helmet
+schild|shield
+sleutel|key
+hangslot|padlock
+vergrootglas|magnifying glass
+batterij|battery
+telefoon|phone
+oude telefoon|old phone
+televisie|television
+windturbine|wind turbine
+atoom|atom
+oneindig|infinity
+wekker|alarm clock
+horloge|watch
+geld|money
+goudstaaf|gold bar
+envelop|envelope
+boek|book
+afstudeerhoed|graduation cap
+handtas|handbag
+koffer|suitcase
+ouder en kind|parent and child
+puzzelhart|puzzle heart
+zonsverduistering|solar eclipse
+druppel|drop
+theaterbord|theater sign
+gluren|peeking
+pijl|arrow
+horizontale lijn|horizontal line
+verticale lijn|vertical line
+schuine lijn|diagonal line
+kruis|cross
+2 lijnen|2 lines
+3 lijnen|3 lines
+raster|grid
+cirkel|circle
+ovaal|oval
+ringen|rings
+halve cirkel|half circle
+vierkant|square
+rechthoek|rectangle
+ruit|diamond shape
+driehoek|triangle
+vijfhoek|pentagon
+zeshoek|hexagon
+achthoek|octagon
+waaier|fan shape
+tekening|drawing
+Verplaatsen|Move
+Vrij tekenen|Free drawing
+Lijn|Line
+Cirkel|Circle
+Rechthoek|Rectangle
+Driehoek|Triangle
+Zet het vinkje aan en klik plaatjes in de volgorde die je wilt.|Tick the box and click images in the order you want.
+Nog leeg. Zet beelden hier neer met de knop In mijn raster, of met een rechtsklik op een vakje van een andere pagina.|Still empty. Add images with the To my grid button, or by right-clicking a box on another page.
+In show zetten|Add to show
+Naam en plaatje...|Name and picture...
+Gelukkig nieuwjaar|Happy new year
+Kies rechts een plaatje, of links gereedschap om te tekenen|Choose a picture on the right, or a tool on the left to draw
+Zet de streep op een tijd en klik hieronder beelden aan, of sleep ze hierheen|Put the marker at a time and click images below, or drag them here
+Alles vanaf hier kiezen|Select all from here
+Er zijn geen lege stukken van 4 seconden of langer.|There are no empty parts of 4 seconds or longer.
+Hier spelen|Play here
+Lege stukken vullen met feestfiguren|Fill empty parts with party figures
+Streep hier zetten|Put marker here
+Webcamfoto weghalen|Remove webcam photo
+blijft donker|stays dark
+mijn show|my show
+Laser zoeken...|Searching for the laser...
+geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?|no laser found. Is it switched on, and is the app on your phone closed?
+Laser|Laser
+Niet verbonden|Not connected
+Zoek laser|Search for laser
+Zoek andere laser|Search for another laser
+Verbind|Connect
+Verder zonder laser|Continue without laser
+Kies hieronder je laser.|Choose your laser below.
+meer lasers gevonden. Kies er een bij Instellen.|several lasers found. Choose one in Settings.
+Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser.|Switch the laser on and close the app on your phone: only one device can be connected at a time. The program remembers your laser.
+`.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
+const ZINNEN=[
+[/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
+[/^(roos|bloem|lus|spirograaf) ([\d:]+)$/,(m,a,b)=>({roos:"rose",bloem:"flower",lus:"loop",spirograaf:"spirograph"})[a]+" "+b],
+[/^(Tekst|Text): (.*) \((\S+)\)$/s,(m,a,b,c)=>`Text: ${b} (${tr(c)})`],
+[/^(Effect|Figuur|Reeks|Beeld|Scroll): (.*)$/s,(m,a,b)=>({Effect:"Effect",Figuur:"Figure",Reeks:"Sequence",Beeld:"Image",Scroll:"Scroll"})[a]+": "+(a=="Scroll"?b:tr(b))],
+[/^Aan: (.*?)( \(via de computer\))?$/s,(m,a,b)=>`On: ${tr(a)}${b?" (via the computer)":""}`],
+[/^Versturen: (.*)$/s,(m,a)=>"Sending: "+tr(a)],
+[/^(Show|Rij|Aftelshow|Op de maat \((\d+) BPM\))( [+-]?[\d:]+)?: (.*)$/s,(m,a,b,c,d)=>`${b?`On the beat (${b} BPM)`:tr(a)}${c||""}: ${tr(d)}`],
+[/^Feestshow: (.*)$/,(m,a)=>"Party show: "+a],
+[/^(.*) staat klaar en begint om (.*)\. Een andere knop stopt hem\.$/,(m,a,b)=>`${tr(a)} is armed and starts at ${b}. Any other button stops it.`],
+[/^(.*) klaar\. Het laatste beeld blijft staan\.$/,(m,a)=>`${tr(a)} finished. The last image stays on.`],
+[/^Verbinding hapert \((.*)\), opnieuw proberen\.\.\.$/,"Connection trouble ($1), trying again..."],
+[/^(UIT IS NIET GELUKT, gebruik de knop op de laser\. )?Fout: (.*)$/s,(m,a,b)=>(a?"SWITCHING OFF FAILED, use the button on the laser. ":"")+"Error: "+tr(b)],
+[/^type (\S+) versie (\S+) wordt niet ondersteund$/,"type $1 version $2 is not supported"],
+[/^Projectieformaat van (\d+) naar (\d+)$/,"Projection size from $1 to $2"],
+[/^Formaat aanpassen lukt niet: (.*)$/s,(m,a)=>"Could not change the size: "+tr(a)],
+[/^Test (\d) van (\d): eerst (.*), dan hoort er een (\d) te staan$/,(m,a,b,c,d)=>`Test ${a} of ${b}: first ${tr(c)}, then you should see a ${d}`],
+[/^Deze tekens kan de laser niet tekenen: (.*)$/,"The laser cannot draw these characters: $1"],
+[/^Deze SVG lukt niet: (.*)$/s,(m,a)=>"This SVG does not work: "+tr(a)],
+[/^Er ging iets mis \((.*)\)\.$/s,"Something went wrong ($1)."],
+[/^Er zitten geen figuren of reeksen in je show\..*$/s,"There are no figures or sequences in your show. The laser cannot store text and drawings as a program."],
+[/^Dit zijn (\d+) beelden en de laser kan er (\d+) bewaren\..*$/s,"These are $1 images and the laser can store $2. A sequence counts as several images."],
+[/^De laser krijgt een programma van (\d+) beelden\.(?: (\d+) beelden gaan niet mee.*?\.)?(.*)$/s,(m,a,b)=>`The laser gets a program of ${a} images.${b?` ${b} images are left out (text, drawings or effects).`:""} This replaces the program in the laser. Continue?`],
+[/^(.*) \(niet opgeslagen\)$/,"$1 (not saved)"],[/^Aftelshow: (.*)$/,(m,a)=>"Countdown: "+tr(a)],
+[/^Eerst je wijzigingen in "(.*)" opslaan\?$/,'Save your changes in "$1" first?'],
+[/^Er is al een show "(.*)"\. Vervangen\?$/,'There already is a show "$1". Replace it?'],[/^Show "(.*)" verwijderen\?$/,'Delete show "$1"?'],
+[/^Opgeslagen als (.*)\.$/,"Saved as $1."],[/^(.*) is verwijderd\.$/,"$1 has been deleted."],[/^(.*) is weg\. Je beelden staan er nog\.$/,"$1 has been removed. Your images are still there."],
+[/^(.*) is niet te lezen\. Er is niets veranderd\.$/,"$1 cannot be read. Nothing has changed."],
+[/^In je show gezet op (.*)\.$/,"Added to your show at $1."],[/^(\d+) beelden in je show gezet op (.*)\.$/,"$1 images added to your show at $2."],
+[/^(\d+) regels op de tijdlijn gezet, verdeeld over (\d+) beelden\.(?: (\d+) figuren vullen de stiltes\.)?(?:\nBij snelle stukken staat tekst tot (\S+) seconde eerder of later in beeld\.)?$/,(m,a,b,c,d)=>`${a} lines put on the timeline, spread over ${b} images.${c?` ${c} figures fill the silences.`:""}${d?`\nIn fast parts, text appears up to ${d.replace(",",".")} seconds earlier or later.`:""}`],
+[/^(Blok|(\d+) blokken) geknipt\. Zet de streep en plak met Ctrl\+V\.$/,(m,a,b)=>`${b?b+" blocks":"Block"} cut. Place the marker and paste with Ctrl+V.`],
+[/^(.*) toegevoegd\. (?:Het eerste|Het) begint op (.*)\.$/,(m,a,b)=>`${a.replaceAll(" en "," and ")} added, starting at ${b}.`],
+[/^(\d+) figuren toegevoegd tussen de tekst\.$/,"$1 figures added between the text."],
+[/^(.*) begint op (.*)\. Sla het resultaat op onder een nieuwe naam\.$/,"$1 starts at $2. Save the result under a new name."],
+[/^(\d+) (blok is|blokken zijn) overschreven\. Met Ctrl\+Z.*$/,(m,a)=>`${a} ${a==1?"block was":"blocks were"} overwritten. Ctrl+Z brings ${a==1?"it":"them"} back.`],
+[/^Show van (\d+) beelden gemaakt\..*$/,"Made a show of $1 images. Change what you like and press Play."],[/^Vanaf nu gebruikt het programma manier (\d)\.$/,"From now on the program uses method $1."],
+[/^Te weinig tijd om te versturen, daarom vallen weg:\n(.*)$/s,(m,a)=>"Too little time to send, so these are left out:\n"+a.split("\n").map(tr).join("\n")],[/^Geef het blok ervoor meer seconden\.$/,"Give the block before it more seconds."],
+[/^en nog (\d+)(.*)$/,"and $1 more"],
+[/^Voor nummer (\d+): (.*?)\. Een ander nummer\? Zet eerst de streep daarin\. (.*)$/s,(m,a,b,c)=>`For song ${a}: ${b}. Another song? Put the marker in it first. ${tr(c)}`],
+[/^(\d+) regels met tijden gevonden, van (.*) tot (.*)\.$/,"$1 lines with times found, from $2 to $3."],
+[/^(\d+) regels zonder tijden\. Klik op Meetikken.*$/,"$1 lines without times. Click Tap along and mark on the music when each line starts."],[/^(\d+) regels zonder tijden\. Kies eerst.*$/,"$1 lines without times. Choose music first, then you can tap along."],
+[/^(\d+)\. (.*)  \((.*) tot (.*)\)$/,"$1. $2  ($3 to $4)"],[/^(\d+) nummers \((.*)\)$/,"$1 songs ($2)"],[/^(.*) laden\.\.\.$/,"Loading $1..."],
+[/^(Klaar|Gestopt): (\d+) foto's gemaakt(?:, (\d+) bleven donker)?\.$/,(m,a,b,c)=>`${a=="Klaar"?"Done":"Stopped"}: ${b} photos taken${c?`, ${c} stayed dark`:""}.`],
+[/^(\d+) van (\d+): (.*)\. Nog ongeveer (\d+) min\.$/,(m,a,b,c,d)=>`${a} of ${b}: ${tr(c)}. About ${d} min. left.`],[/^(\d+) van (\d+)$/,"$1 of $2"],
+[/^Je bewerkt het blok op (.*)$/,"You are editing the block at $1"],[/^Straks: (.*)$/s,"Next: $1"],
+[/^De eerste 100 van (\d+)\..*$/,"The first 100 of $1. Search in English or Dutch."],[/^(\d+) gevonden\..*$/,"$1 found. They get the color you choose at the bottom."],
+[/^(\d+) blokken gekozen$/,"$1 blocks selected"],[/^(\d+) blokken wissen \(Delete\)$/,"Delete $1 blocks (Delete)"],
+[/^Begint over (?:(\d+) uur en )?(\d+) min (\d+) sec\.$/,(m,a,b,c)=>`Starts in ${a?a+" h ":""}${b} min ${c} sec.`],[/^Versie (\d+) .*$/,"Version $1"]];
+let taalNu="en";const mist=new Set;
+function tr(s){if(taalNu=="nl"||typeof s!="string")return s;const k=s.trim();if(!k)return s;let v=WOORDEN.get(k);if(v==null)for(const[re,naar]of ZINNEN)if(re.test(k)){v=k.replace(re,naar);break}if(v==null){if(/[a-z]{3}/i.test(k))mist.add(k);return s}return s.replace(k,()=>v)}
+{const bron=new WeakMap,attr=["title","placeholder","aria-label"];
+const knoop=n=>{if(n.parentElement?.closest("script,style,textarea"))return;const v=n.nodeValue,b=bron.get(n);const nl=b&&b.uit===v?b.nl:v,uit=tr(nl);bron.set(n,{nl,uit});if(uit!==v)n.nodeValue=uit};
+const eigenschap=(e,a)=>{const v=e.getAttribute(a);if(v==null)return;const m=bron.get(e)||{},b=m[a],nl=b&&b.uit===v?b.nl:v,uit=tr(nl);m[a]={nl,uit};bron.set(e,m);if(uit!==v)e.setAttribute(a,uit)};
+const boom=n=>{if(n.nodeType==3){knoop(n);return}if(n.nodeType!=1)return;for(const a of attr)eigenschap(n,a);const w=document.createTreeWalker(n,5);while(w.nextNode()){const x=w.currentNode;if(x.nodeType==3)knoop(x);else for(const a of attr)eigenschap(x,a)}};
+new MutationObserver(l=>{for(const m of l){if(m.type=="childList")m.addedNodes.forEach(boom);else if(m.type=="characterData")knoop(m.target);else eigenschap(m.target,m.attributeName)}}).observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:attr});
+window.taal=(t,bewaar=true)=>{taalNu=t;document.documentElement.lang=t;boom(document.documentElement);document.querySelectorAll("#talen button").forEach(b=>b.classList.toggle("aan",b.dataset.t==t));if(bewaar)vraag("taal",{taal:t});if(typeof S!="undefined"&&S.b)hertekenStraks()};
+const teken2=CanvasRenderingContext2D.prototype.fillText;CanvasRenderingContext2D.prototype.fillText=function(s,...r){return teken2.call(this,tr(s),...r)};
+for(const n of["confirm","prompt","alert"]){const o=window[n].bind(window);window[n]=(s,d)=>n=="prompt"?o(tr(s),d):o(tr(s))}
+document.querySelectorAll("#talen button").forEach(b=>b.onclick=()=>{taal(b.dataset.t);b.blur()})}
+
+const KLEUR={rood:"#ff4a3a",groen:"#35f060",blauw:"#5577ff",geel:"#ffe23a",cyaan:"#35efff",paars:"#e34dff",wit:"#ffffff"};
+const NR=[null,"rood","groen","blauw","geel","cyaan","paars","wit"].map(k=>KLEUR[k]);
+const TOETS="1234567890qwertyuiopasdfghjkl;zxcvbnm,./", MAX=340;
+let D,S={stappen:[],muziek:null},stand={},pagina="Laseranimaties",actief=-1,tab="live";
+async function vraag(wat,data={}){
+  let a;try{const r=await fetch("/"+wat,{method:"POST",headers:{"X-Sleutel":sleutel},body:JSON.stringify(data)});a=await r.json()}
+  catch{meld("Het programma op de computer reageert niet. Start het opnieuw.",true);throw new Error("weg")}
+  if(a.fout){meld(a.fout,true);throw new Error(a.fout)}return a}
+addEventListener("unhandledrejection",e=>e.preventDefault());
+let meldklok;function meld(t,fout){const m=$("melding");m.textContent=t;m.className=fout?"fout":"";m.style.display="block";clearTimeout(meldklok);meldklok=setTimeout(()=>m.style.display="none",fout?9000:3500)}
+const kopie=x=>JSON.parse(JSON.stringify(x)), klem=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+/* ---- plaatjes ---- */
+let beweegt=null;setInterval(()=>{if(beweegt&&!document.hidden)hertekenStraks()},350);const fotos={},punten={};let wacht=new Map,wachtklok;
+function sleutelVan(s){return s.soort=="effect"?`effect:${s.groep}:${s.nummer}`:s.soort=="figuur"?`figuur:${s.groep}:${s.nummer}`:s.soort=="reeks"||s.soort=="figuren"?`${s.soort}:${s.naam}`:null}
+function naamVan(s){const n=D.namen[sleutelVan(s)];if(s.titel)return s.titel;if(n&&n.naam)return n.naam;if(s.tekst)return s.tekst;if(s.naam)return s.naam.replaceAll("_"," ");if(s.soort=="donker")return"donker";return`${s.groep} ${s.nummer}`}
+function fotoVan(s){let u=null;const nm=D.namen[sleutelVan(s)];if(s.soort=="reeks"&&!["stampede","waterhole","flock","night_hunt"].includes(s.naam))u="reeks/"+s.naam;
+  const fg={lines:"Line",arcs:"Arc",bright_dots:"Bright",dots:"Dot",christmas:"Christmas"};if(s.soort=="figuren"){const b=s.beelden.find(x=>fg[x[0]]);if(b)u=`figuur/${fg[b[0]]}_${String(b[1]).padStart(3,"0")}`}
+  if(s.soort=="figuur"){const g={"lijnen":"Line","cirkels en spiralen":"Arc","grote stippen":"Bright","stippen":"Dot","kerst":"Christmas"}[s.groep];if(g)u=`figuur/${g}_${String(s.nummer).padStart(3,"0")}`}
+  if(s.soort=="effect"){const n=D.namen[sleutelVan(s)];if(n&&n.foto)u="foto/"+n.foto}
+  const strook=!!(nm&&nm.cam);if(strook)u="cam/"+nm.cam;if(!u)return null;if(!fotos[u]){const i=new Image;i.src=`/${u}?s=${encodeURIComponent(sleutel)}`;fotos[u]={i,ok:false,strook};i.onload=()=>{fotos[u].ok=true;hertekenStraks()};}return fotos[u]}
+function lijnenVan(s){if(s.punten)return s.punten;if(s.soort!="tekst")return null;const k=JSON.stringify([s.tekst,s.kleur,s.hoogte,!!s.grof]);if(punten[k])return punten[k];
+  wacht.set(k,s);clearTimeout(wachtklok);wachtklok=setTimeout(async()=>{const w=[...wacht].slice(0,200);wacht=new Map;const a=await vraag("punten",{stappen:w.map(x=>x[1])});w.forEach((x,i)=>punten[x[0]]=a.punten[i]);hertekenStraks()},20);return null}
+function teken(c,s,x,y,m,helder=1){ // vak met middelpunt x,y en maat m
+  const f=fotoVan(s);if(f&&f.ok&&f.strook){const m6=f.i.width/6,n=beweegt===s?Math.floor(Date.now()/350)%6:2;c.drawImage(f.i,n*m6,0,m6,f.i.height,x-m/2,y-m/2,m,m);return}if(D.namen[sleutelVan(s)]?.donker){c.fillStyle="#66748a";c.textAlign="center";c.textBaseline="middle";c.font=`${Math.max(10,m/6)}px Segoe UI`;c.fillText("blijft donker",x,y);return}if(f&&f.ok){const v=f.i.width/f.i.height,b=v>1?m*Math.min(v,1.35):m;c.drawImage(f.i,x-b/2,y-b/v/2,b,b/v);return}
+  const p=lijnenVan(s);if(p){const z=m/2/MAX;c.lineWidth=Math.max(1,m/70);c.lineJoin=c.lineCap="round";let open=false;
+    for(let i=0;i<p.length;i++){const[a,b,k]=p[i];if(k&&i){c.beginPath();c.strokeStyle=NR[k];c.moveTo(x+p[i-1][0]*z,y-p[i-1][1]*z);c.lineTo(x+a*z,y-b*z);c.stroke()}}return}
+  c.fillStyle="#7f8da0";c.textAlign="center";c.textBaseline="middle";c.font=`${Math.max(10,m/4)}px Segoe UI`;
+  c.fillText(s.soort=="donker"?"donker":s.soort=="scroll"?"→ "+s.tekst.slice(0,8):s.soort=="figuren"?tr(naamVan(s)).slice(0,9):s.nummer??tr(naamVan(s)).slice(0,9),x,y)}
+function vlak(cv,b,h){const r=devicePixelRatio||1;b=b||cv.clientWidth;h=h||cv.clientHeight;if(cv.width!=Math.round(b*r)||cv.height!=Math.round(h*r)){cv.width=Math.round(b*r);cv.height=Math.round(h*r)}const c=cv.getContext("2d");c.setTransform(r,0,0,r,0,0);c.clearRect(0,0,b,h);return[c,b,h]}
+let hk;function hertekenStraks(){cancelAnimationFrame(hk);hk=requestAnimationFrame(()=>{document.querySelectorAll("canvas[data-stap]").forEach(schets);tekenLijn();tekenVoorbeeld()})}
+function schets(cv){if(!cv.clientWidth)return;const[c,b,h]=vlak(cv);teken(c,cv.stap,b/2,h/2,Math.min(b,h)*.92)}
+function plaat(s){const cv=document.createElement("canvas");cv.dataset.stap="";cv.stap=s;return cv}
+function vak(s,klik,toets){const b=document.createElement("button");b.className="vak";b.style.setProperty("--soort",SOORT[s.soort][1]);b.title=naamVan(s);b.append(plaat(s));const n=document.createElement("span");n.textContent=naamVan(s);b.append(n);if(toets){const k=document.createElement("kbd");k.textContent=toets.toUpperCase();b.append(k)}b.onclick=klik;if(D.namen[sleutelVan(s)]?.cam){b.onmouseenter=()=>beweegt=s;b.onmouseleave=()=>{beweegt=null;hertekenStraks()}}return b}
+
+/* ---- navigatie ---- */
+/* Zolang er nog nooit verbinding was, is alleen Instellen bruikbaar. Daarna blijft alles open, ook als bluetooth even wegvalt. */
+let slot=true,laserProbeer=0;
+function toonLaser(n){const l=n.laser,bezig=n.soort=="bezig",lijst=(l.gevonden||[]).filter(x=>!n.verbonden||x.adres!=l.adres);
+  if(slot&&n.verbonden){zetSlot(false);ga("live")}else if(slot&&!bezig&&!(l.gevonden?.length>1)&&Date.now()>laserProbeer){if(laserProbeer)vraag("verbind");laserProbeer=Date.now()+20000}
+  $("laserlamp").className=n.verbonden?"aan":"";$("lasernaam").textContent=n.verbonden?"Verbonden":bezig?n.tekst:"Niet verbonden";$("laseruitleg").textContent=n.verbonden?`${l.naam} (${l.adres})`:n.soort=="fout"?n.tekst:"";
+  $("laserzoek").disabled=bezig||n.loopt;$("laserzoek").textContent=n.verbonden?"Zoek andere laser":"Zoek laser";$("zonderlaser").hidden=!slot;
+  const k=JSON.stringify([lijst,bezig]);if($("laserlijst").dataset.k!=k){$("laserlijst").dataset.k=k;$("laserlijst").replaceChildren(...lijst.map(x=>{const d=document.createElement("div");d.className="rij";d.style.marginTop="10px";const b=document.createElement("span");b.style.flex=1;b.textContent=`${x.naam} (${x.adres})`;const e=document.createElement("button");e.textContent="Verbind";e.disabled=bezig;e.onclick=()=>{stopGeluid();vraag("kies_laser",x)};d.append(b,e);return d}))}}
+function zetSlot(aan){slot=aan;$("nav").classList.toggle("slot",aan);document.body.classList.toggle("slot",aan)}
+$("laserzoek").onclick=()=>{stopGeluid();laserProbeer=Date.now()+20000;vraag("zoek_laser")};$("zonderlaser").onclick=()=>{zetSlot(false);ga("show")};
+function ga(s){if(slot&&s!="instellen")return;tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();hertekenStraks()}
+$("nav").onclick=e=>e.target.dataset.s&&ga(e.target.dataset.s);
+$("uit").onclick=()=>{stopGeluid();vraag("uit")};$("donker").onclick=()=>vraag("donker");
+$("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
+function kleurknoppen(el,namen,start,cb){el.replaceChildren(...namen.map(n=>{const b=document.createElement("button");b.title=n;b.setAttribute("aria-label",n);if(KLEUR[n])b.style.background=KLEUR[n];else{b.className="woord";b.textContent=n}b.dataset.k=n;b.onclick=()=>{el.waarde=n;el.toon();cb&&cb(n)};return b}));el.waarde=start;el.toon=()=>[...el.children].forEach(b=>b.classList.toggle("aan",b.dataset.k==el.waarde));el.toon()}
+
+/* ---- live ---- */
+const UITLEG={"Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
+window.paginaNu=()=>pagina;const paginas=()=>[...Object.keys(D.paginas),"Mijn raster"], inhoud=n=>n=="Mijn raster"?D.raster:D.paginas[n];
+function vulLive(){$("paginas").replaceChildren(...paginas().map(n=>{const b=document.createElement("button");b.textContent=n;b.classList.toggle("aan",n==pagina);b.onclick=()=>{pagina=n;actief=-1;vulLive();b.blur()};return b}));
+  $("paginauitleg").textContent=UITLEG[pagina]||"Klik een beeld aan, druk op de toets in het vakje of loop erdoor met de pijltjes.";$("viavak").hidden=pagina!="Snelle reeksen";
+  const l=inhoud(pagina);$("raster").replaceChildren(...l.map((s,i)=>{const b=vak(s,()=>vuur(i),TOETS[i]);b.classList.toggle("aan",i==actief);b.oncontextmenu=e=>{e.preventDefault();menuVoor(e,s,i)};return b}));
+  if(!l.length)$("raster").innerHTML='<p class="uitleg" style="grid-column:1/-1">Nog leeg. Zet beelden hier neer met de knop In mijn raster, of met een rechtsklik op een vakje van een andere pagina.</p>';hertekenStraks()}
+function vuur(i){const s=inhoud(pagina)[i];if(!s)return;actief=i;[...$("raster").children].forEach((b,j)=>b.classList.toggle("aan",j==i));stopGeluid();vraag("toon",{stap:s,live:true,naam:naamVan(s)})}
+function menuVoor(e,s,i,pagina=window.paginaNu()){const m=$("menu"),k=sleutelVan(s),knop=(t,f)=>{const b=document.createElement("button");b.textContent=t;b.onclick=()=>{m.style.display="none";f()};return b};
+  const l=[knop("In show zetten",()=>voegToe([kopie(s)]))];
+  if(pagina=="Mijn raster"){l.push(knop("Naam wijzigen",()=>{const n=prompt("Naam onder het vakje:",naamVan(s));if(n){s.titel=n.slice(0,40);bewaarRaster()}}),knop("Weghalen",()=>{D.raster.splice(i,1);bewaarRaster()}))}
+  else{l.push(knop("In mijn raster",()=>naarRaster([kopie(s)])));if(k){l.push(knop("Naam en plaatje...",()=>noem(s,k)));if(D.namen[k]?.cam||D.namen[k]?.donker)l.push(knop("Webcamfoto weghalen",()=>{delete D.namen[k].cam;delete D.namen[k].donker;vraag("namen",{namen:D.namen});vulLive()}))}}
+  m.replaceChildren(...l);m.style.display="flex";m.style.left=Math.min(e.clientX,innerWidth-200)+"px";m.style.top=Math.min(e.clientY,innerHeight-160)+"px"}
+addEventListener("click",e=>{if(!$("menu").contains(e.target))$("menu").style.display="none"});
+function naarRaster(l){D.raster.push(...l.map(s=>{s=kopie(s);delete s.middernacht;return s}));bewaarRaster();meld("In je eigen raster gezet.")}
+function bewaarRaster(){vraag("raster",{stappen:D.raster});if(pagina=="Mijn raster")vulLive()}
+function noem(s,k){const d=$("naamdialoog"),nu=D.namen[k]||{};let foto=nu.foto||null;$("nieuwenaam").value=nu.naam||"";
+  $("galerij").replaceChildren(...(s.soort=="effect"?D.fotos:[]).map(n=>{const i=new Image;i.loading="lazy";i.alt="plaatje "+n;i.src=`/foto/${n}?s=${encodeURIComponent(sleutel)}`;i.classList.toggle("aan",n==foto);i.onclick=()=>{foto=foto==n?null:n;[...$("galerij").children].forEach(x=>x.classList.toggle("aan",x==i&&foto==n))};return i}));
+  d.returnValue="nee";d.showModal();d.onclose=()=>{if(d.returnValue!="ja")return;D.namen[k]={...D.namen[k],naam:$("nieuwenaam").value.trim(),foto};vraag("namen",{namen:D.namen});vulLive()}}
+let L={},liveklok,pijlklok;function loop(d){const n=inhoud(pagina).length;if(!n)return;const i=actief<0?0:klem(actief+d,0,n-1);actief=i;[...$("raster").children].forEach((b,j)=>b.classList.toggle("aan",j==i));$("raster").children[i].scrollIntoView({block:"nearest"});clearTimeout(pijlklok);pijlklok=setTimeout(()=>vuur(i),160)}
+function liveAnders(stuur=true){clearTimeout(liveklok);$("groottetekst").textContent=L.grootte+"%";$("sneltekst").textContent=L.snelheid;liveklok=setTimeout(async()=>{await vraag("live",L);if(stuur&&actief>=0&&!stand.loopt)vraag("toon",{stap:inhoud(pagina)[actief],live:true,opnieuw:true,naam:naamVan(inhoud(pagina)[actief])})},350)}
+function vulBeweging(){$("livebeweging").replaceChildren(...["eigen",...D.bewegingen].map(n=>{const b=document.createElement("button");b.textContent=n;b.classList.toggle("aan",L.beweging==n);b.onclick=()=>{L.beweging=n;vulBeweging();liveAnders()};return b}))}
+$("grootte").oninput=e=>{L.grootte=+e.target.value;liveAnders()};$("snelheid").oninput=e=>{L.snelheid=+e.target.value;liveAnders()};$("mic").onchange=e=>{L.muziek=e.target.checked;liveAnders()};
+function tekenPad(){const p=$("pad");if(!p.clientWidth)return;const[c,b,h]=vlak(p);c.strokeStyle="#333c49";c.beginPath();c.moveTo(b/2,0);c.lineTo(b/2,h);c.moveTo(0,h/2);c.lineTo(b,h/2);c.stroke();c.fillStyle=KLEUR.groen;c.beginPath();c.arc(b/2+L.x/MAX*b/2,h/2-L.y/MAX*h/2,7,0,7);c.fill()}
+$("pad").onpointerdown=$("pad").onpointermove=e=>{if(!e.buttons)return;const r=$("pad").getBoundingClientRect();L.x=Math.round(klem((e.clientX-r.left)/r.width*2-1,-1,1)*MAX);L.y=Math.round(-klem((e.clientY-r.top)/r.height*2-1,-1,1)*MAX);tekenPad();liveAnders()};
+$("herstel").onclick=()=>{Object.assign(L,{kleur:"eigen",grootte:100,beweging:"eigen",x:0,y:0,snelheid:70,muziek:false});zetLive();liveAnders()};
+function zetLive(){$("grootte").value=L.grootte;$("snelheid").value=L.snelheid;$("mic").checked=L.muziek;$("livekleur").waarde=L.kleur;$("livekleur").toon();vulBeweging();tekenPad();$("groottetekst").textContent=L.grootte+"%";$("sneltekst").textContent=L.snelheid}
+let tikken=[],maatnul=Date.now()/1000;const maat=nul=>vraag("maat",{bpm:+$("bpm").value,tellen:+$("tellen").value,willekeurig:$("willekeurig").checked,nul});
+function tik(){const n=Date.now()/1000;if(tikken.length&&n-tikken.at(-1)>2)tikken=[];tikken=[...tikken.slice(-15),n];if(tikken.length>3){const b=60*(tikken.length-1)/(n-tikken[0]);if(b>=40&&b<=220)$("bpm").value=b.toFixed(1)}maatnul=n;maat(n)}
+$("tik").onclick=tik;for(const i of["bpm","tellen","willekeurig"])$(i).onchange=()=>maat();
+$("auto").onclick=async()=>{actief=-1;stopGeluid();await vraag("live",L);await maat();vraag("auto",{stappen:inhoud(pagina)})};
+
+/* ---- webcam ---- */
+let camstroom=null,kaderC=[.15,.05,.85,.95],camloopt=false;const slaap=ms=>new Promise(r=>setTimeout(r,ms));
+function tekenKader(){const[c,b,h]=vlak($("camkader")),[x,y,u,v]=kaderC;c.fillStyle="#0008";c.fillRect(0,0,b,h);c.clearRect(x*b,y*h,(u-x)*b,(v-y)*h);c.strokeStyle=KLEUR.groen;c.lineWidth=2;c.strokeRect(x*b,y*h,(u-x)*b,(v-y)*h)}
+$("camkader").onpointerdown=e=>{if(camloopt)return;const r=$("camkader").getBoundingClientRect(),p=q=>[klem((q.clientX-r.left)/r.width,0,1),klem((q.clientY-r.top)/r.height,0,1)],a=p(e),oud=kaderC;$("camkader").setPointerCapture(e.pointerId);$("camkader").onpointermove=q=>{const b=p(q);kaderC=[Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(a[0],b[0]),Math.max(a[1],b[1])];tekenKader()};$("camkader").onpointerup=()=>{$("camkader").onpointermove=$("camkader").onpointerup=null;if(kaderC[2]-kaderC[0]<.05||kaderC[3]-kaderC[1]<.05)kaderC=oud;tekenKader()}};
+async function openCam(id){camstroom?.getTracks().forEach(t=>t.stop());try{camstroom=await navigator.mediaDevices.getUserMedia({video:{deviceId:id?{exact:id}:undefined,width:{ideal:1280}},audio:false})}catch(e){$("camstand").textContent=e.name=="NotAllowedError"?"Geef toestemming voor de camera (icoon in de adresbalk of venstertitel) en open dit opnieuw.":"Geen webcam gevonden, of hij is al in gebruik door een ander programma.";$("camstart").disabled=true;return}
+  $("camstart").disabled=false;$("camstand").textContent="";$("cambeeld").srcObject=camstroom;await $("cambeeld").play();const l=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind=="videoinput"),nu=camstroom.getVideoTracks()[0].getSettings().deviceId;$("camkeus").replaceChildren(...l.map((d,i)=>{const o=document.createElement("option");o.value=d.deviceId;o.textContent=d.label||"Camera "+(i+1);o.selected=d.deviceId==nu;return o}));tekenKader()}
+$("camkeus").onchange=e=>openCam(e.target.value);
+$("webcam").onclick=()=>{const n=inhoud(pagina).filter(s=>sleutelVan(s)).length;if(!n){meld("Deze pagina heeft al getekende voorbeelden. Kies bijvoorbeeld Laseranimaties of Bewegende figuren.");return}$("camdialoog").showModal();openCam()};
+$("camdialoog").onclose=()=>{camloopt=false;camstroom?.getTracks().forEach(t=>t.stop());camstroom=null};$("camdicht").onclick=()=>$("camdialoog").close();
+const MC=150,werk=document.createElement("canvas");werk.width=werk.height=MC;const wc=werk.getContext("2d",{willReadFrequently:true});
+async function kijk(aantal){ // helderste waarde van een paar beelden, zodat ook een half getekend figuur heel wordt
+  const v=$("cambeeld"),[x,y,u,w]=kaderC,B=v.videoWidth,H=v.videoHeight,bw=(u-x)*B,bh=(w-y)*H,s=Math.min(MC/bw,MC/bh);let uit=null;
+  for(let i=0;i<aantal;i++){wc.fillStyle="#000";wc.fillRect(0,0,MC,MC);wc.drawImage(v,x*B,y*H,bw,bh,(MC-bw*s)/2,(MC-bh*s)/2,bw*s,bh*s);const d=wc.getImageData(0,0,MC,MC).data;if(!uit)uit=new Uint8ClampedArray(d);else for(let j=0;j<d.length;j++)if(d[j]>uit[j])uit[j]=d[j];await slaap(45)}return uit}
+$("camstart").onclick=async()=>{if(camloopt){camloopt=false;return}camloopt=true;$("camstart").textContent="Stop";const p=pagina,l=inhoud(p).filter(s=>{const k=sleutelVan(s);return k&&($("camalles").checked||!(D.namen[k]?.cam||D.namen[k]?.donker))});let goed=0,donker=0;
+  try{await vraag("donker");await slaap(1800);const leeg=await kijk(6);
+    for(let n=0;n<l.length&&camloopt;n++){const s=l[n],k=sleutelVan(s);$("camstand").textContent=`${n+1} van ${l.length}: ${naamVan(s)}. Nog ongeveer ${Math.ceil((l.length-n)*5.5/60)} min.`;await vraag("toon",{stap:s,naam:naamVan(s)});
+      for(let i=0;i<20&&camloopt;i++){await slaap(150);const q=await(await fetch("/stand",{headers:{"X-Sleutel":sleutel}})).json();if(q.soort=="fout")throw new Error("laser");if(q.tekst=="Aan: "+naamVan(s))break}
+      await slaap(1300);const strook=document.createElement("canvas");strook.width=6*MC;strook.height=MC;const c=strook.getContext("2d");let licht=0;
+      for(let i=0;i<6&&camloopt;i++){const d=await kijk(4),o=c.createImageData(MC,MC);let raakt=0;for(let j=0;j<d.length;j+=4){let m=0;for(let q=0;q<3;q++){const v=Math.min(255,Math.max(0,d[j+q]-leeg[j+q]-14)*1.7);o.data[j+q]=v;m=Math.max(m,v)}o.data[j+3]=255;if(m>60)raakt++}licht=Math.max(licht,raakt);c.putImageData(o,i*MC,0);await slaap(170)}
+      if(!camloopt)break;const nm=D.namen[k]={...D.namen[k]};delete nm.cam;delete nm.donker;if(licht<12){nm.donker=true;donker++}else{nm.cam=(await vraag("plaatje",{sleutel:k,foto:strook.toDataURL("image/jpeg",.85)})).cam;goed++}await vraag("namen",{namen:D.namen})}
+    $("camstand").textContent=`${camloopt?"Klaar":"Gestopt"}: ${goed} foto's gemaakt${donker?`, ${donker} bleven donker`:""}.`}catch{$("camstand").textContent="Gestopt: de laser reageerde niet. Wat al gelukt was, is bewaard."}
+  camloopt=false;$("camstart").textContent="Start deze pagina";vraag("donker");vulLive()};
+
+/* ---- tekst ---- */
+let tekstklok,tekstbeelden=[];
+let kaarten={},kaart=-1;const kaartSleutel=(l,i)=>l[i].tekst+"#"+l.slice(0,i).filter(s=>s.tekst==l[i].tekst).length;
+async function tekstvraag(scroll){const a=await vraag("tekst",{tekst:$("bericht").value,kleur:$("tekstkleur").waarde,hoogte:+$("hoogte").value,beweging:$("tekstbeweging").value,tempo:+$("tempo").value,scroll,snelheid:+$("scrollsnel").value});if(!scroll)a.stappen.forEach((s,i)=>Object.assign(s,kaarten[kaartSleutel(a.stappen,i)]||{}));return a}
+function tekstAnders(){clearTimeout(tekstklok);tekstklok=setTimeout(async()=>{if(!$("bericht").value.trim()||$("tekstkleur").waarde=="regenboog"){tekstbeelden=[];kaart=-1;$("beelden").textContent=$("bericht").value.trim()?"Regenboog werkt alleen bij scrollen.":"";toonKaart();return}
+  tekstbeelden=(await tekstvraag(false)).stappen;if(kaart>=tekstbeelden.length)kaart=-1;$("beelden").replaceChildren(...tekstbeelden.map((s,i)=>{const d=document.createElement("button");d.className="beeld";d.append(plaat(s),`${s.seconden} sec.`);d.onclick=()=>{kaart=kaart==i?-1:i;toonKaart();d.blur()};return d}));toonKaart();hertekenStraks()},250)}
+function toonKaart(){[...$("beelden").children].forEach((d,i)=>d.classList.toggle("aan",i==kaart));const s=tekstbeelden[kaart];$("kaart").hidden=!s;if(!s)return;$("kaartnaam").textContent=s.tekst;$("kaartkleur").waarde=s.kleur;$("kaartkleur").toon();$("kaartbeweging").value=s.beweging;$("kaartsec").value=s.seconden}
+function kaartAnders(w){const k=kaartSleutel(tekstbeelden,kaart);kaarten[k]={...kaarten[k],...w};tekstAnders()}
+$("kaartbeweging").onchange=e=>kaartAnders({beweging:e.target.value});$("kaartsec").onchange=e=>kaartAnders({seconden:klem(+e.target.value||3,1,60)});$("kaartterug").onclick=()=>{delete kaarten[kaartSleutel(tekstbeelden,kaart)];tekstAnders()};$("kaarttoon").onclick=()=>{stopGeluid();vraag("toon",{stap:tekstbeelden[kaart]})};
+for(const i of["bericht","hoogte","tempo","tekstbeweging"])$(i).addEventListener("input",tekstAnders);
+async function toonTekst(scroll){const l=(await tekstvraag(scroll)).stappen;stopGeluid();if(l.length==1)vraag("toon",{stap:l[0]});else speelLos(l,"Tekst",$("herhaaltekst").checked)}
+async function speelLos(stappen,titel,herhalen){const a=await vraag("speel",{stappen,titel,herhalen,vanaf:0});losseShow=true;meldVervallen(a)}
+function meldVervallen(a){if(a.vervallen&&a.vervallen.length)meld("Te weinig tijd om te versturen, daarom vallen weg:\n"+a.vervallen.slice(0,8).join("\n")+"\nGeef het blok ervoor meer seconden.",true)}
+$("toontekst").onclick=()=>toonTekst(false);$("scrolltekst").onclick=()=>toonTekst(true);
+$("tekstinshow").onclick=async()=>voegToe((await tekstvraag(false)).stappen);$("tekstinraster").onclick=async()=>naarRaster((await tekstvraag(false)).stappen);
+
+/* ---- tekenen ---- */
+// Elk voorwerp is een lijst lijnen [kleur, punten]; een plaatje is dus een geheel dat je kunt verplaatsen.
+let vw=[],kies=-1,terugLijst=[],verderLijst=[],muis="kies",anker=null,greep=null,zweef=-1,rij=[],pal="iconen";const KNR={rood:1,groen:2,blauw:3,geel:4,cyaan:5,paars:6,wit:7};
+const GEREEDSCHAP={kies:"Verplaatsen",vrij:"Vrij tekenen",lijn:"Lijn",cirkel:"Cirkel",rechthoek:"Rechthoek",driehoek:"Driehoek",weg:"Weghalen"};
+function zetMuis(n){muis=n;zweef=-1;if(n!="kies")kies=-1;[...$("gereedschap").children].forEach(x=>x.classList.toggle("aan",x.dataset.n==n));tekenVlak()}
+$("gereedschap").replaceChildren(...Object.entries(GEREEDSCHAP).map(([n,t])=>{const b=document.createElement("button");b.textContent=t;b.dataset.n=n;b.classList.toggle("aan",n==muis);b.onclick=()=>{zetMuis(n);b.blur()};return b}));
+function schaal(){const c=$("tekenvlak"),b=c.clientWidth,h=c.clientHeight;return[b/2,h/2,Math.min(b,h)/2/MAX]}
+function kader(o){let a=1e9,b=1e9,c=-1e9,d=-1e9;for(const[,p]of o)for(const[x,y]of p){a=Math.min(a,x);b=Math.min(b,y);c=Math.max(c,x);d=Math.max(d,y)}return[a,b,c,d]}
+const PAD=14;
+function tekenVlak(){const cv=$("tekenvlak");if(!cv.clientWidth)return;const[c]=vlak(cv),[mx,my,z]=schaal(),X=x=>mx+x*z,Y=y=>my-y*z;c.strokeStyle="#222a35";c.strokeRect(X(-MAX)+.5,Y(MAX)+.5,2*MAX*z-1,2*MAX*z-1);c.beginPath();c.moveTo(mx,Y(MAX));c.lineTo(mx,Y(-MAX));c.moveTo(X(-MAX),my);c.lineTo(X(MAX),my);c.stroke();c.lineJoin=c.lineCap="round";
+  if(!vw.length){c.fillStyle="#728095";c.textAlign="center";c.font="16px Segoe UI";c.fillText("Kies rechts een plaatje, of links gereedschap om te tekenen",mx,my-20)}
+  vw.forEach((o,i)=>{c.lineWidth=i==zweef?5:2.5;for(const[k,p]of o){c.strokeStyle=i==zweef&&muis=="weg"?KLEUR.rood:NR[k];c.beginPath();p.forEach(([x,y],j)=>j?c.lineTo(X(x),Y(y)):c.moveTo(X(x),Y(y)));c.stroke()}});
+  if(vw[kies]){const[a,b,d,e]=kader(vw[kies]);c.lineWidth=1;c.setLineDash([5,4]);c.strokeStyle="#9fc4ff";c.strokeRect(X(a)-PAD,Y(e)-PAD,(d-a)*z+2*PAD,(e-b)*z+2*PAD);c.setLineDash([]);c.fillStyle="#9fc4ff";c.fillRect(X(d)+PAD-6,Y(b)+PAD-6,12,12);c.beginPath();c.arc(X((a+d)/2),Y(e)-PAD-18,7,0,7);c.fill();c.beginPath();c.moveTo(X((a+d)/2),Y(e)-PAD-11);c.lineTo(X((a+d)/2),Y(e)-PAD);c.stroke()}
+  $("terug").disabled=!terugLijst.length;$("verder").disabled=!verderLijst.length;$("dubbel").disabled=$("voorwerpweg").disabled=!vw[kies]}
+function onthoud(){terugLijst=[...terugLijst.slice(-99),kopie(vw)];verderLijst=[]}
+function vorige(){if(!terugLijst.length)return;verderLijst.push(kopie(vw));vw=terugLijst.pop();kies=-1;tekenVlak()}
+function volgende(){if(!verderLijst.length)return;terugLijst.push(kopie(vw));vw=verderLijst.pop();kies=-1;tekenVlak()}
+$("terug").onclick=vorige;$("verder").onclick=volgende;$("wis").onclick=()=>{if(vw.length){onthoud();vw=[];kies=-1;tekenVlak()}};
+function voorwerpWeg(i=kies){if(!vw[i])return;onthoud();vw.splice(i,1);kies=zweef=-1;tekenVlak()}$("voorwerpweg").onclick=()=>voorwerpWeg();
+function dubbel(){if(!vw[kies])return;onthoud();const o=kopie(vw[kies]);vw.push(o);kies=vw.length-1;schuif(o,30,-30);tekenVlak()}$("dubbel").onclick=dubbel;
+function schuif(o,dx,dy){const[a,b,c,d]=kader(o);dx=klem(dx,-MAX-a,MAX-c);dy=klem(dy,-MAX-b,MAX-d);for(const[,p]of o)for(const q of p){q[0]+=dx;q[1]+=dy}}
+function plek(e,vrij){const r=$("tekenvlak").getBoundingClientRect(),[mx,my,z]=schaal(),x=(e.clientX-r.left-mx)/z,y=(my-(e.clientY-r.top))/z;return vrij?[x,y]:[klem(x,-MAX,MAX),klem(y,-MAX,MAX)]}
+function raak([x,y]){const z=schaal()[2];let best=-1,af=12/z;vw.forEach((o,i)=>{for(const[,l]of o)for(let j=1;j<l.length;j++){const[a,b]=l[j-1],[c,d]=l[j],q=(c-a)**2+(d-b)**2,t=q?klem(((x-a)*(c-a)+(y-b)*(d-b))/q,0,1):0,w=Math.hypot(x-a-t*(c-a),y-b-t*(d-b));if(w<=af){af=w;best=i}}});
+  if(best<0){let g=1e12;vw.forEach((o,i)=>{const[a,b,c,d]=kader(o),m=(c-a)*(d-b);if(x>=a&&x<=c&&y>=b&&y<=d&&m<g){g=m;best=i}})}return best}
+function grepen([x,y]){if(!vw[kies])return null;const[a,b,c,d]=kader(vw[kies]),z=schaal()[2],p=PAD/z,n=(u,v)=>Math.hypot(x-u,y-v)*z<14;return n(c+p,b-p)?"maat":n((a+c)/2,d+p+18/z)?"draai":null}
+function vorm([x1,y1],[x2,y2]){if(muis=="lijn"){if(Math.abs(y2-y1)<.08*Math.abs(x2-x1))y2=y1;else if(Math.abs(x2-x1)<.08*Math.abs(y2-y1))x2=x1;return[[x1,y1],[x2,y2]]}
+  if(muis=="rechthoek")return[[x1,y1],[x2,y1],[x2,y2],[x1,y2],[x1,y1]];if(muis=="driehoek")return[[x1,y2],[(x1+x2)/2,y1],[x2,y2],[x1,y2]];
+  let a=Math.abs(x2-x1)/2,b=Math.abs(y2-y1)/2;if(Math.abs(a-b)<.12*Math.max(a,b))a=b=(a+b)/2;return Array.from({length:41},(_,i)=>[(x1+x2)/2+a*Math.cos(i*Math.PI/20),(y1+y2)/2+b*Math.sin(i*Math.PI/20)])}
+$("tekenvlak").onpointerdown=e=>{if(e.button)return;$("tekenvlak").setPointerCapture(e.pointerId);const p=plek(e,true);
+  if(muis=="weg"){const i=raak(p);if(i>=0)voorwerpWeg(i);return}
+  if(muis=="kies"){const g=grepen(p);if(!g)kies=raak(p);if(vw[kies])greep={soort:g||"schuif",van:p,oud:kopie(vw[kies]),voor:kopie(vw),bewogen:false};tekenVlak();return}
+  onthoud();anker=plek(e);vw.push([[KNR[$("penkleur").waarde],[anker]]])};
+$("tekenvlak").onpointermove=e=>{const p=plek(e,true);
+  if(greep){const o=kopie(greep.oud),[a,b,c,d]=kader(o);if(Math.hypot(p[0]-greep.van[0],p[1]-greep.van[1])<3&&!greep.bewogen)return;greep.bewogen=true;
+    if(greep.soort=="schuif")schuif(o,p[0]-greep.van[0],p[1]-greep.van[1]);
+    else if(greep.soort=="maat"){const s0=Math.max(1,Math.hypot(greep.van[0]-a,greep.van[1]-d)),max=Math.min((MAX-a)/Math.max(1,c-a),(d+MAX)/Math.max(1,d-b)),s=klem(Math.hypot(p[0]-a,p[1]-d)/s0,.05,max);for(const[,l]of o)for(const q of l){q[0]=a+(q[0]-a)*s;q[1]=d+(q[1]-d)*s}}
+    else{const mx=(a+c)/2,my=(b+d)/2;let h=Math.atan2(p[1]-my,p[0]-mx)-Math.PI/2;const v=Math.PI/12;if(!e.shiftKey&&Math.abs(h/v-Math.round(h/v))<.2)h=Math.round(h/v)*v;const C=Math.cos(h),S2=Math.sin(h);for(const[,l]of o)for(const q of l){const x=q[0]-mx,y=q[1]-my;q[0]=mx+x*C-y*S2;q[1]=my+x*S2+y*C}const k=kader(o),f=Math.min(1,2*MAX/(k[2]-k[0]),2*MAX/(k[3]-k[1]));if(f<1)for(const[,l]of o)for(const q of l){q[0]=mx+(q[0]-mx)*f;q[1]=my+(q[1]-my)*f}schuif(o,0,0)}
+    vw[kies]=o;tekenVlak();return}
+  if(anker){const l=vw.at(-1)[0],q=plek(e);if(muis=="vrij")l[1].push(q);else l[1]=vorm(anker,q);tekenVlak();return}
+  const g=muis=="kies"?grepen(p):null,i=muis=="kies"||muis=="weg"?raak(p):-1;$("tekenvlak").style.cursor=g=="maat"?"nwse-resize":g=="draai"?"grab":i>=0?(muis=="weg"?"pointer":"move"):"default";if(i!=zweef){zweef=i;tekenVlak()}};
+$("tekenvlak").onpointerup=$("tekenvlak").onpointercancel=()=>{if(greep){if(greep.bewogen){terugLijst=[...terugLijst.slice(-99),greep.voor];verderLijst=[]}greep=null}if(anker){if(vw.at(-1)[0][1].length<2){vw.pop();terugLijst.pop()}anker=null}tekenVlak()};
+function naarLijnen(p){const u=[];for(const[x,y,k]of p){if(!k)u.push([0,[[x,y]]]);else if(u.length&&(!u.at(-1)[0]||u.at(-1)[0]==k)){u.at(-1)[0]=k;u.at(-1)[1].push([x,y])}else u.push([k,[u.length?u.at(-1)[1].at(-1):[x,y],[x,y]]])}return u.filter(l=>l[0]&&l[1].length>1)}
+function zetNeer(o){ // eerste plaatje groot, volgende kleiner op een vrije plek
+  onthoud();if(vw.length){const[a,b,c,d]=kader(o),s=240/Math.max(c-a,d-b,1),mx=(a+c)/2,my=(b+d)/2;for(const[,l]of o)for(const q of l){q[0]=(q[0]-mx)*s;q[1]=(q[1]-my)*s}
+    let best=[0,0],veel=-1;for(const x of[-200,0,200])for(const y of[200,0,-200]){let af=1e9;for(const v of vw)for(const[,l]of v)for(const q of l)af=Math.min(af,Math.hypot(q[0]-x,q[1]-y));if(af>veel){veel=af;best=[x,y]}}schuif(o,...best)}
+  vw.push(o);zetMuis("kies");kies=vw.length-1;tekenVlak()}
+const LEUK="beer wine martini champagne party-popper cake cake-slice gift crown trophy medal rocket ghost skull bot dog cat rabbit bird fish squirrel turtle snail panda paw-print flame zap star moon sun cloud snowflake rainbow tree-pine tree-palm flower rose heart smile laugh angry frown music guitar piano drum mic speaker headphones disc-3 gamepad dices puzzle pizza ice-cream-cone popcorn candy cherry apple banana coffee plane car bike train-front ship sailboat tent castle house key gem coins bell clock hourglass umbrella anchor globe bomb sword shield wand-sparkles eye hand thumbs-up infinity".split(" ");
+let lucide=null;
+async function haalLucide(){const d=await(await fetch("/lucide",{headers:{"X-Sleutel":sleutel}})).json();if(!d.iconen)return;const m=new Map(d.iconen.map(x=>[x[0],x]));lucide={woorden:d.woorden,lijst:[...LEUK.filter(n=>m.has(n)).map(n=>m.get(n)),...d.iconen.filter(x=>!LEUK.includes(x[0]))]};$("pallucide").hidden=false;$("pallucide").textContent=`Lucide (${d.iconen.length})`}
+function zoekLucide(z){if(!z)return lucide.lijst;const t=[z];for(const[n,e]of Object.entries(lucide.woorden))if(n==z||(z.length>2&&n.startsWith(z)))t.push(...e.split(","));const s=lucide.lijst.map(x=>{let p=0;for(const w of t){const delen=x[0].split("-");if(x[0]==w)p=Math.max(p,4);else if(delen.includes(w))p=Math.max(p,3);else if(x[0].includes(w))p=Math.max(p,w.length>2?2:0);else if((" "+x[1]+" ").includes(" "+w+" "))p=Math.max(p,1)}return[p,x]}).filter(x=>x[0]);return s.sort((a,b)=>b[0]-a[0]).map(x=>x[1])}
+const lucideStap=x=>{const k=KNR[$("penkleur").waarde];return{soort:"tekening",naam:x[0],kanalen:{},seconden:5,punten:x[2].flatMap(l=>{const u=[];for(let i=0;i<l.length;i+=2)u.push([l[i],l[i+1],i?k:0,0]);return u})}};
+function vulPalet(){for(const[i,p]of[["palicoon","iconen"],["palvorm","vormen"],["pallucide","lucide"]])$(i).classList.toggle("aan",pal==p);const z=$("zoek").value.trim().toLowerCase();let l,n;
+  if(pal=="lucide"){const a=zoekLucide(z);n=a.length;l=a.slice(0,100).map(lucideStap)}else{l=D[pal].filter(s=>!z||s.naam.toLowerCase().includes(z));n=l.length}
+  $("paluitleg").textContent=pal!="lucide"?"":n>100?`De eerste 100 van ${n}. Zoek in het Nederlands of Engels.`:n?`${n} gevonden. Ze krijgen de kleur die je onderaan kiest.`:"";
+  $("palet").replaceChildren(...l.map(s=>{const b=vak(s,()=>{b.blur();if($("inrij").checked){rij.push(kopie(s));toonRij()}else zetNeer(naarLijnen(kopie(s.punten)))});return b}));if(!l.length)$("palet").innerHTML='<p class="uitleg" style="grid-column:1/-1">Niets gevonden. Probeer een ander woord.</p>';hertekenStraks()}
+let zoekklok;$("zoek").oninput=()=>{clearTimeout(zoekklok);zoekklok=setTimeout(vulPalet,150)};$("palicoon").onclick=()=>{pal="iconen";vulPalet()};$("palvorm").onclick=()=>{pal="vormen";vulPalet()};$("pallucide").onclick=()=>{pal="lucide";vulPalet()};
+const tekening=async()=>(await vraag("tekening",{lijnen:vw.flat(),beweging:$("tekenbeweging").value})).stap;
+const toonTekening=async()=>{const s=await tekening();stopGeluid();vraag("toon",{stap:s})};$("toontekening").onclick=toonTekening;
+$("tekeninginshow").onclick=async()=>voegToe([await tekening()]);$("tekeninginraster").onclick=async()=>{const s=await tekening(),n=prompt("Naam onder het vakje:","mijn tekening");if(n){s.titel=n.slice(0,40);naarRaster([s])}};
+$("svg").onclick=()=>kiesBestand(".svg",async f=>{const a=await vraag("svg",{svg:await f.text(),kleur:$("penkleur").waarde});zetNeer(a.lijnen)});
+function kiesBestand(soort,cb,meer){const i=document.createElement("input");i.type="file";i.accept=soort;i.multiple=!!meer;i.onchange=()=>i.files[0]&&cb(meer?[...i.files]:i.files[0]);i.click()}
+function toonRij(){$("rijtje").replaceChildren(...rij.map((s,i)=>{const c=plaat(s);c.title="Klik om weg te halen";c.onclick=()=>{rij.splice(i,1);toonRij()};return c}));if(!rij.length)$("rijtje").innerHTML='<span class="uitleg">Zet het vinkje aan en klik plaatjes in de volgorde die je wilt.</span>';hertekenStraks()}
+const rijStappen=()=>{if(!rij.length){meld("Zet eerst plaatjes in de rij.",true);throw new Error}return rij.map(s=>({...kopie(s),seconden:klem(+$("rijsec").value||3,2,60)}))};
+$("speelrij").onclick=()=>{stopGeluid();speelLos(rijStappen(),"Rij",true)};$("rijleeg").onclick=()=>{rij=[];toonRij()};$("rijinshow").onclick=()=>voegToe(rijStappen());$("rijtekening").onclick=async()=>{rij.push(await tekening());toonRij()};
+
+/* ---- show: gegevens ---- */
+// Elk blok heeft een eigen begintijd t. Lege plekken zijn donker; de server krijgt een gewone rij stappen.
+let gekozen=new Set,streep=0,zoom=24,showOud=[],showVerder=[],bewaarklok,losseShow=false,bewerk=null,plakbord=[];
+S.b=[];
+const eind=b=>b.t+b.seconden,duur=()=>S.b.reduce((m,b)=>Math.max(m,eind(b)),0),eerste=()=>[...gekozen].sort((a,b)=>a.t-b.t)[0],rond=x=>Math.round(x*1e4)/1e4;
+function uitStappen(l){let t=0;const u=[];for(const s of l||[]){if(s.soort!="donker")u.push({...kopie(s),t:rond(t)});t+=s.seconden}return u}
+function stappen(tot=0){const u=[];let nu=0;for(const b of[...S.b].sort((a,c)=>a.t-c.t)){const s=kopie(b),gat=b.t-nu;delete s.t;if(gat>.02){if(gat<.35){if(u.length)u.at(-1).seconden+=gat;else s.seconden+=gat}else u.push({soort:"donker",seconden:gat})}u.push(s);nu=eind(b)}if(tot-nu>.5)u.push({soort:"donker",seconden:tot-nu});u.forEach(s=>s.seconden=rond(s.seconden));return u}
+function wijzig(f){showOud=[...showOud.slice(-79),kopie(S.b)];showVerder=[];f();bewerk=null;toonBewerk();naWijziging()}
+function naWijziging(){S.b.sort((a,b)=>a.t-b.t);gekozen=new Set([...gekozen].filter(b=>S.b.includes(b)));bewaar();toonBlok();maakLengte()}
+function bewaar(vuil=true){S.vuil=vuil&&(S.b.length>0||!!S.naam);toonNaam();clearTimeout(bewaarklok);bewaarklok=setTimeout(()=>vraag("bewaar",{stappen:stappen(),muziek:S.muziek,naam:S.naam,vuil:S.vuil}),500)}
+function herstelShow(verder){const van=verder?showVerder:showOud,naar=verder?showOud:showVerder;if(!van.length)return;naar.push(kopie(S.b));S.b=van.pop();gekozen=new Set;naWijziging()}
+/* Maakt plaats: de vaste blokken blijven zoals ze zijn, andere worden korter of schuiven opzij. */
+function maakPlaats(vast){let weg=0;for(const f of[...vast].sort((a,b)=>a.t-b.t))for(const o of[...S.b]){if(vast.has(o)||eind(o)<=f.t+.001||o.t>=eind(f)-.001)continue;const staart=eind(o)-eind(f),kop=f.t-o.t;
+    if(kop>=.5){if(staart>=1&&!/tekst|scroll/.test(o.soort)){const n=kopie(o);delete n.middernacht;n.t=eind(f);n.seconden=staart;S.b.push(n)}o.seconden=kop}
+    else if(staart>=.5){o.t=eind(f);o.seconden=staart}else{S.b.splice(S.b.indexOf(o),1);weg++}}
+  if(weg)meld(`${weg} ${weg==1?"blok is":"blokken zijn"} overschreven. Met Ctrl+Z haal je ${weg==1?"het":"ze"} terug.`)}
+/* Zet nieuwe blokken neer vanaf tijdstip t, zo mogelijk in de vrije ruimte. */
+function zetVanaf(l,t){const n=new Set;for(const s of l){const b={...kopie(s),t:rond(t),seconden:s.seconden||5},v=S.b.filter(o=>o.t>t+.001).reduce((m,o)=>Math.min(m,o.t),1e9);delete b.middernacht;if(v-t>=1)b.seconden=Math.min(b.seconden,v-t);S.b.push(b);n.add(b);maakPlaats(new Set([b]));t=eind(b)}gekozen=n;return t}
+function voegToe(l,waar){
+  if(bewerk&&S.b.includes(bewerk)){const o=bewerk,som=l.reduce((n,s)=>n+s.seconden,0);wijzig(()=>{let t=o.t;const nieuw=l.map((s,i)=>{const n=kopie(s);n.t=rond(t);n.seconden=rond(o.seconden*s.seconden/som);t+=n.seconden;if(o.karaoke)n.karaoke=true;if(!i&&o.middernacht)n.middernacht=true;return n});S.b.splice(S.b.indexOf(o),1,...nieuw);gekozen=new Set(nieuw)});meld("Opgeslagen op dezelfde plek in je show.");ga("show");return}
+  const loopt=lopend(),t=waar??loopt??streep;wijzig(()=>{const e=zetVanaf(l,t);if(loopt==null)streep=e});if(tab!="show")meld(`${l.length==1?"In je show gezet":l.length+" beelden in je show gezet"} op ${klokTekst(t)}.`);else if(loopt==null)zorgZichtbaar(streep)}
+let biebpagina="Feest";function vulBieb(){const n=[...paginas(),"Extra"];$("biebpaginas").replaceChildren(...n.map(x=>{const b=document.createElement("button");b.textContent=x;b.classList.toggle("aan",x==biebpagina);b.onclick=()=>{biebpagina=x;vulBieb();b.blur()};return b}));
+  const l=biebpagina=="Extra"?[]:inhoud(biebpagina);$("biebraster").replaceChildren(...l.map(s=>{const b=vak(s,()=>{if(!pas)voegToe([s]);b.blur()});b.onpointerdown=e=>e.button||sleepUit(e,s);b.oncontextmenu=e=>{e.preventDefault();menuVoor(e,s,l.indexOf(s),biebpagina)};return b}));
+  if(biebpagina=="Extra"){const b=document.createElement("button");b.className="vak";b.innerHTML="<span style='height:auto;font-size:15px;margin:auto'>Aftellen 10 tot 1</span>";b.onclick=()=>voegToe(D.tellen);$("biebraster").append(b)}hertekenStraks()}
+/* Slepen uit de bibliotheek naar de tijdlijn */
+let pas=false;function sleepUit(e,s){const x=e.clientX,y=e.clientY;let g=null;const op=q=>{const r=vakel.getBoundingClientRect();return q.clientX>=r.left&&q.clientX<=r.right&&q.clientY>=r.top-10&&q.clientY<=r.bottom},plek=q=>klem(vastOp((q.clientX-vakel.getBoundingClientRect().left+vakel.scrollLeft)/zoom),0,3600);
+  const beweeg=q=>{if(!g){if(Math.hypot(q.clientX-x,q.clientY-y)<6)return;g=plaat(s);g.className="geest";document.body.append(g);schets(g);document.body.style.userSelect="none"}g.style.left=q.clientX-30+"px";g.style.top=q.clientY-30+"px";sleep=op(q)?{soort:"nieuw",t:plek(q),sec:s.seconden||5}:null;tekenLijn();q.preventDefault()};
+  const klaar=q=>{removeEventListener("pointermove",beweeg);removeEventListener("pointerup",klaar);removeEventListener("pointercancel",klaar);document.body.style.userSelect="";sleep=null;if(g){g.remove();pas=true;setTimeout(()=>pas=false,60);if(q.type=="pointerup"&&op(q)){bewerk=null;const t=plek(q),oud=streep;voegToe([s],t);streep=oud}tekenLijn()}};
+  addEventListener("pointermove",beweeg);addEventListener("pointerup",klaar);addEventListener("pointercancel",klaar)}
+function toonBlok(){const n=gekozen.size,s=n==1?eerste():null;$("bloknaam").textContent=s?naamVan(s):n?`${n} blokken gekozen`:"Geen blok gekozen";$("bloksec").disabled=!s;$("bloksec").value=s?+s.seconden.toFixed(2):"";$("blokbegin").disabled=!s;$("blokbegin").value=s?+s.t.toFixed(2):"";for(const b of $("blokknoppen").children)b.disabled=!(s||(n&&["blokkopie","blokweg"].includes(b.id)));$("bloknul").classList.toggle("aan",!!s?.middernacht);toonStijl();hertekenStraks()}
+/* Kleur, tekst en beweging van de gekozen blokken */
+const FK={wit:0,rood:16,paars:32,blauw:48,groen:64},kleurbaar=b=>["tekst","scroll","tekening","figuren"].includes(b.soort);
+function kleurBlok(b,k){if(b.kleur)b.kleur=k;else if(b.punten)b.punten.forEach(p=>{if(p[2])p[2]=KNR[k]});else if(b.beelden&&k in FK)b.beelden.forEach(x=>x[3]={...x[3],color:FK[k]})}
+function toonStijl(){const l=[...gekozen].filter(kleurbaar),t=l.filter(b=>b.soort=="tekst"),een=gekozen.size==1&&l[0]?.tekst?l[0]:null;$("blokstijl").hidden=!l.length;$("bloktekst").hidden=!een;if(een&&document.activeElement!=$("bloktekst"))$("bloktekst").value=een.tekst;const k=new Set(l.map(b=>b.kleur));$("blokkleur").waarde=k.size==1?l[0]?.kleur:null;$("blokkleur").toon?.();$("blokbeweging").parentElement.hidden=!t.length;if(t.length)$("blokbeweging").value=t[0].beweging}
+$("bloktekst").onchange=async e=>{const b=eerste(),v=e.target.value.trim();if(!b||!v||v==b.tekst){toonStijl();return}if(b.soort=="tekst")await vraag("punten",{stappen:[{...kopie(b),tekst:v}]}).catch(x=>{toonStijl();throw x});wijzig(()=>{b.tekst=v;delete b.titel})};
+$("blokbeweging").onchange=e=>wijzig(()=>gekozen.forEach(b=>{if(b.soort=="tekst")b.beweging=e.target.value}));
+const blokOp=t=>S.b.find(b=>b.t<=t&&t<eind(b));
+function tekenVoorbeeld(){const cv=$("voorbeeld");if(!cv.clientWidth)return;const[c,b,h]=vlak(cv),t=lopend(),s=t!=null?blokOp(t):eerste()||blokOp(streep);if(s)teken(c,s,b/2,h/2,h*.94)}
+$("bloksec").onchange=e=>{const v=+e.target.value,b=eerste();if(v>=.5&&v<=3600)wijzig(()=>{b.seconden=v;maakPlaats(new Set([b]))});else toonBlok()};
+$("blokbegin").onchange=e=>{const v=+e.target.value,b=eerste();if(e.target.value!==""&&v>=0&&v<=3600)wijzig(()=>{b.t=v;maakPlaats(new Set([b]))});else toonBlok()};
+const toonBlokLaser=()=>{stopGeluid();const s=kopie(eerste());delete s.t;vraag("toon",{stap:s})};$("bloktoon").onclick=toonBlokLaser;
+function wisBlokken(){if(gekozen.size)wijzig(()=>{S.b=S.b.filter(b=>!gekozen.has(b));gekozen=new Set})}
+function kopieer(){if(!gekozen.size)return false;const l=[...gekozen].sort((a,b)=>a.t-b.t),t0=l[0].t;plakbord=l.map(b=>({...kopie(b),t:b.t-t0}));plakbord.forEach(b=>delete b.middernacht);return true}
+function knipUit(){if(kopieer()){const n=gekozen.size;wisBlokken();meld(`${n==1?"Blok":n+" blokken"} geknipt. Zet de streep en plak met Ctrl+V.`)}}
+function plak(t=lopend()??streep){if(!plakbord.length){meld("Kopieer of knip eerst een blok.");return}wijzig(()=>{const n=new Set(plakbord.map(b=>({...kopie(b),t:rond(t+b.t)})));S.b.push(...n);gekozen=n;maakPlaats(n);if(lopend()==null)streep=Math.max(...[...n].map(eind))});zorgZichtbaar(streep)}
+function dupliceer(){if(!kopieer())return;const t=Math.max(...[...gekozen].map(eind));plak(t)}
+$("blokkopie").onclick=dupliceer;$("blokweg").onclick=wisBlokken;
+const nulBlok=()=>wijzig(()=>{const b=eerste(),w=b.middernacht;S.b.forEach(s=>delete s.middernacht);if(!w)b.middernacht=true});$("bloknul").onclick=nulBlok;
+function splits(t=streep){const a=S.b.find(b=>b.t+.5<=t&&t<=eind(b)-.5);if(!a){meld("Zet de streep eerst midden in een blok.",true);return}wijzig(()=>{const b=kopie(a);delete b.middernacht;b.t=rond(t);b.seconden=eind(a)-t;a.seconden=t-a.t;S.b.push(b);gekozen=new Set([b])})}
+$("blokknip").onclick=()=>splits();
+function bewerkBlok(){const s=eerste();if(!s)return;if(s.soort=="tekst"||s.soort=="scroll"){$("bericht").value=s.tekst;kaarten={};$("tekstkleur").waarde=s.kleur;$("tekstkleur").toon();if(s.hoogte){$("hoogte").value=s.hoogte;$("tekstbeweging").value=s.beweging}tekstAnders();ga("tekst")}
+  else if(s.punten){onthoud();vw=[naarLijnen(kopie(s.punten))];kies=-1;ga("tekenen")}else{meld("Dit is een vast figuur van de laser. Sleep een ander figuur op deze plek.");return}bewerk=s;toonBewerk()}
+/* Een regel blijft een blok; alleen meer regels of te lange tekst worden meer beelden binnen dezelfde tijd. */
+async function slaBewerktOp(){const o=bewerk;if(!o||!S.b.includes(o)){toonBewerk();return}
+  if(o.punten)return voegToe([await tekening()]);
+  const v=$("bericht").value.trim(),kleur=$("tekstkleur").waarde;if(!v){meld("Typ eerst een tekst.");return}
+  if(o.soort=="scroll"||kleur=="regenboog"){const l=(await tekstvraag(true)).stappen;if(l?.length)voegToe(l);return}
+  if(!v.includes("\n")){const eigen=tekstbeelden.length==1?kaarten[kaartSleutel(tekstbeelden,0)]||{}:{},n={...kopie(o),tekst:v,kleur,hoogte:+$("hoogte").value,beweging:$("tekstbeweging").value,...(eigen.kleur&&{kleur:eigen.kleur}),...(eigen.beweging&&{beweging:eigen.beweging})};delete n.titel;
+    if(v.length<=Math.max(24,o.tekst.length)){let past=true;try{await vraag("punten",{stappen:[n]})}catch{past=false}if(past)return voegToe([n])}}
+  voegToe((await tekstvraag(false)).stappen)}
+function toonBewerk(){const o=bewerk&&S.b.includes(bewerk)?bewerk:null;document.querySelectorAll(".bewerkbalk").forEach(d=>{d.hidden=!o||(d.parentElement.id=="tekst")!=["tekst","scroll"].includes(o.soort);if(o)d.firstChild.textContent=`Je bewerkt het blok op ${Math.floor(o.t/60)}:${(o.t%60).toFixed(1).padStart(4,"0")}`})}
+document.querySelectorAll(".bewerkbalk").forEach(d=>{const[op,weg]=d.querySelectorAll("button");op.onclick=slaBewerktOp;weg.onclick=()=>{bewerk=null;toonBewerk();ga("show")}});
+$("blokbewerk").onclick=bewerkBlok;
+/* Vult lege stukken met bewegende feestfiguren, op de maat */
+function vulLeeg(min=4,m=audio?nummers()[0]:null,tot=audio?audio.duration-1:duur()){const tel=m?60/m.bpm:.5,F=D.paginas.Feest.filter(s=>s.soort=="figuren");let nu=m?(m.t?m.t:Math.min(m.eerste,2)):0,n=0,vorig=null;const nieuw=[];
+  for(const b of[...S.b].sort((a,b)=>a.t-b.t).concat({t:tot,seconden:0})){if(b.t>tot)break;let g=b.t-nu;while(g>=min){let s;do s=F[Math.floor(Math.random()*F.length)];while(s===vorig);vorig=s;let d=16*tel;while(d<6)d*=2;if(g-d<min)d=g;nieuw.push({...kopie(s),t:rond(nu),seconden:rond(d),vulling:true});nu+=d;g-=d;n++}nu=Math.max(nu,eind(b))}S.b.push(...nieuw);return n}
+
+const SOORT={tekst:["#4b3a08","#ffcc4d"],scroll:["#4b3a08","#ffcc4d"],tekening:["#0d3a44","#35cfe6"],reeks:["#3d1747","#d56bf0"],figuur:["#172c56","#6c9dff"],figuren:["#172c56","#6c9dff"],effect:["#123d24","#37d67a"],donker:["#1b1f26","#77859a"]};
+/* ---- show: tijdlijn ---- */
+const RH=30,DH=24,GH=88,GY=RH+DH,BY=GY+GH+8,BH=86,vakel=$("lijnvak"),cvl=$("lijn");let sleep=null;
+const totaal=()=>Math.max(duur()+5,streep+5,audio?audio.duration:0,20);
+function maakLengte(){const b=Math.max(totaal()*zoom,vakel.clientWidth);$("lengte").style.width=b+"px";tekenLijn()}
+function klokTekst(t,d=1){const m=Math.floor(t/60),s=t-m*60;return m+":"+s.toFixed(d).padStart(d?3+d:2,"0")}
+function tekenLijn(){if(!vakel.clientWidth)return;const b=vakel.clientWidth,h=vakel.clientHeight;cvl.style.width=b+"px";cvl.style.height=h+"px";const[c]=vlak(cvl,b,h),x0=vakel.scrollLeft,X=t=>t*zoom-x0,t0=x0/zoom,t1=(x0+b)/zoom;
+  c.fillStyle="#141920";c.fillRect(0,0,b,RH);
+  const trap=[.1,.5,1,5,10,30,60,300],groot=[1,5,10,15,30,60,120,300].find(s=>s*zoom>=70)||600,klein=trap.find(s=>s*zoom>=8)||600;
+  for(let i=Math.floor(t0/klein);i*klein<=t1;i++){const t=i*klein,x=Math.round(X(t))+.5,sec=Math.abs(t-Math.round(t))<.001;c.strokeStyle=sec?"#56637a":"#333d4c";c.beginPath();c.moveTo(x,RH-(sec?10:5));c.lineTo(x,RH);c.stroke()}
+  c.font="13px Segoe UI";c.textAlign="left";c.textBaseline="middle";
+  for(let i=Math.floor(t0/groot);i*groot<=t1;i++){const t=i*groot,x=Math.round(X(t))+.5,min=t%60==0;c.strokeStyle=min?"#7d8da6":"#2c3542";c.lineWidth=min?2:1;c.beginPath();c.moveTo(x,0);c.lineTo(x,h);c.stroke();c.lineWidth=1;c.fillStyle=min?"#fff":"#b4c0d0";c.fillText(klokTekst(t,0),x+5,11)}
+  if(audio&&S.muziek){c.fillStyle="#3f9d68";const my=GY+GH/2;for(let x=0;x<b;x++){const a=Math.floor((x0+x)/zoom*200),z=Math.max(a+1,Math.floor((x0+x+1)/zoom*200));let p=0;for(let i=a;i<z&&i<pieken.length;i++)p=Math.max(p,pieken[i]);if(a<pieken.length)c.fillRect(x,my-p*GH/2,1,Math.max(1,p*GH))}
+    nummers().forEach((m,k,l)=>{const tot=Math.min(t1,l[k+1]?.t??audio.duration),van=Math.max(t0,k?m.t:0),tel=60/m.bpm,om=tel*zoom>=9?1:tel*zoom*4>=9?4:16;if(tel*zoom*om>=6)for(let i=Math.ceil((van-m.eerste)/tel/om)*om;m.eerste+i*tel<=tot;i+=om){const x=X(m.eerste+i*tel);c.strokeStyle=i%4?"#ffffff1c":"#ffffff55";c.beginPath();c.moveTo(x,GY);c.lineTo(x,GY+GH);c.stroke()}
+      if(l.length>1){const x=X(m.t);c.fillStyle="#35d07f";c.fillRect(x,GY,3,GH);c.textAlign="left";c.textBaseline="top";c.font="600 13px Segoe UI";c.fillText(`${k+1}. ${titel(m)}`,Math.max(x,0)+8,GY+4)}})}
+  else{c.fillStyle="#66748a";c.textAlign="center";c.fillText("Kies muziek om hier de golfvorm te zien",b/2,GY+GH/2)}
+  c.fillStyle="#15191f";c.fillRect(0,RH,b,DH-2);const dl=S.muziek?.delen||[];dl.forEach((d,i)=>{const a=X(d.t),z=X(dl[i+1]?dl[i+1].t:totaal());if(z<0||a>b)return;c.fillStyle="#3a3112";c.fillRect(a+1,RH+1,z-a-2,DH-4);c.fillStyle=KLEUR.geel;c.fillRect(a,RH,2,DH-2);c.save();c.beginPath();c.rect(a,RH,z-a,DH);c.clip();c.textAlign="left";c.textBaseline="middle";c.font="13px Segoe UI";c.fillText(d.naam,Math.max(a,0)+8,RH+DH/2-1);c.restore()});if(audio&&!dl.length){c.fillStyle="#7f8da0";c.textAlign="left";c.font="12px Segoe UI";c.textBaseline="middle";c.fillText("Dubbelklik hier om een songdeel te benoemen",8,RH+DH/2-1)}
+  c.fillStyle="#0d1116";c.fillRect(0,BY,b,BH);
+  for(const s of S.b){const a=X(s.t),z=X(eind(s));if(z<0||a>b)continue;const w=z-a,k=gekozen.has(s);c.save();c.beginPath();c.rect(a,BY-3,w,BH+6);c.clip();const sk=SOORT[s.soort];c.fillStyle=k?"#5a6b85":sk[0];c.fillRect(a+1,BY,w-2,BH);c.fillStyle="#000b";c.fillRect(a+3,BY+3,Math.max(0,w-6),BH-26);c.strokeStyle=k?"#fff":sk[1];c.lineWidth=k?2.5:1;c.strokeRect(a+1,BY+1,w-2,BH-2);
+    if(w>24){const m=Math.min(56,w-6);teken(c,s,a+m/2+3,BY+32,m)}if(w>46){c.fillStyle="#d5dde8";c.font="12px Segoe UI";c.textAlign="left";c.textBaseline="middle";c.fillText(naamVan(s),a+6,BY+BH-13)}if(w>110){c.fillStyle="#91a0b4";c.textAlign="right";c.fillText(s.seconden.toFixed(1)+"s",z-7,BY+13)}c.restore();
+    if(s.middernacht){c.fillStyle=KLEUR.geel;c.fillRect(a-1,RH,3,h-RH);c.font="bold 13px Segoe UI";c.textAlign="left";c.textBaseline="middle";c.fillText("0:00",a+6,GY+12)}}
+  if(!S.b.length){c.fillStyle="#66748a";c.textAlign="center";c.font="14px Segoe UI";c.fillText("Zet de streep op een tijd en klik hieronder beelden aan, of sleep ze hierheen",b/2,BY+BH/2)}
+  if(sleep?.soort=="nieuw"){c.fillStyle="#5aa2ff55";c.fillRect(X(sleep.t),BY,sleep.sec*zoom,BH);c.fillStyle=KLEUR.blauw;c.fillRect(X(sleep.t)-1,BY-6,3,BH+12);c.font="bold 13px Segoe UI";c.textAlign="left";c.textBaseline="middle";c.fillText(klokTekst(sleep.t),X(sleep.t)+6,BY+12)}
+  if(sleep?.soort=="vak"&&sleep.bewogen){const a=X(Math.min(sleep.t0,sleep.t)),z=X(Math.max(sleep.t0,sleep.t));c.fillStyle="#5aa2ff33";c.fillRect(a,BY-4,z-a,BH+8);c.strokeStyle=KLEUR.blauw;c.strokeRect(a,BY-4,z-a,BH+8)}
+  if(sleep?.soort=="tijd"&&lopend()!=null){c.fillStyle="#fff";c.fillRect(X(streep)-1,0,2,h)}
+  const t=lopend(),p=X(t??streep);c.fillStyle=t!=null?KLEUR.rood:"#fff";c.fillRect(p-1,0,2,h);c.beginPath();c.moveTo(p-7,0);c.lineTo(p+7,0);c.lineTo(p,11);c.fill();$("tijd").textContent=klokTekst(t??streep)}
+vakel.onscroll=tekenLijn;
+function zoomNaar(z,px){z=klem(z,Math.max(.5,vakel.clientWidth/totaal()/1.05),400);px=px??vakel.clientWidth/2;const t=(vakel.scrollLeft+px)/zoom;zoom=z;maakLengte();vakel.scrollLeft=t*zoom-px;tekenLijn()}
+vakel.addEventListener("wheel",e=>{e.preventDefault();if(e.shiftKey||Math.abs(e.deltaX)>Math.abs(e.deltaY))vakel.scrollLeft+=e.deltaX||e.deltaY;else zoomNaar(zoom*Math.exp(-e.deltaY*.0016),e.clientX-vakel.getBoundingClientRect().left)},{passive:false});
+$("zoomin").onclick=()=>zoomNaar(zoom*1.5,streep*zoom-vakel.scrollLeft>0&&streep*zoom-vakel.scrollLeft<vakel.clientWidth?streep*zoom-vakel.scrollLeft:undefined);$("zoomuit").onclick=()=>zoomNaar(zoom/1.5);$("zoompas").onclick=()=>{zoomNaar(0);vakel.scrollLeft=0};
+function zorgZichtbaar(t){const x=t*zoom;if(x<vakel.scrollLeft||x>vakel.scrollLeft+vakel.clientWidth-60)vakel.scrollLeft=x-80}
+function opLijn(e){const q=vakel.getBoundingClientRect(),x=e.clientX-q.left+vakel.scrollLeft,y=e.clientY-q.top,t=x/zoom;if(y<BY-4)return{soort:"tijd",t};
+  let best=null,af=7;for(const b of S.b)for(const kant of["r","l"]){const p=(kant=="r"?eind(b):b.t)*zoom,d=Math.abs(p-x),binnen=kant=="r"?x<=p:x>=p,m=Math.min(7,b.seconden*zoom/4);if(d<=(binnen?m:4)&&d<af){af=d;best={soort:"rand",b,kant,t}}}if(best)return best;const b=blokOp(t);return b?{soort:"blok",b,t}:{soort:"leeg",t}}
+cvl.onpointerdown=e=>{if(e.button)return;vakel.focus({preventScroll:true});const p=opLijn(e);cvl.setPointerCapture(e.pointerId);if(p.soort=="tijd"){zetStreep(p.t);sleep={soort:"tijd"};return}
+  if(p.soort=="leeg"){if(!e.ctrlKey&&!e.shiftKey)gekozen=new Set;zetStreep(p.t);sleep={soort:"vak",t0:p.t,t:p.t,x:e.clientX,basis:new Set(gekozen)};toonBlok();return}
+  if(e.ctrlKey||e.shiftKey){if(e.shiftKey&&gekozen.size){const l=[...gekozen,p.b],a=Math.min(...l.map(b=>b.t)),z=Math.max(...l.map(eind));gekozen=new Set(S.b.filter(b=>b.t>=a-.001&&eind(b)<=z+.001))}else gekozen.has(p.b)?gekozen.delete(p.b):gekozen.add(p.b);toonBlok();return}
+  if(!gekozen.has(p.b))gekozen=new Set([p.b]);const o=p.soort=="rand"&&S.b.find(b=>b!==p.b&&Math.abs(p.kant=="r"?b.t-eind(p.b):eind(b)-p.b.t)<.03);
+  sleep={...p,buur:o||null,x:e.clientX,bewogen:false,oud:kopie(S.b),van:new Map([...gekozen].map(b=>[b,b.t])),a:p.b.t,z:eind(p.b),ba:o?o.t:0,bz:o?eind(o):0};toonBlok()};
+cvl.onpointermove=e=>{const p=opLijn(e);if(!sleep){cvl.style.cursor={rand:"ew-resize",blok:"grab",tijd:"pointer"}[p.soort]||"default";return}if(sleep.soort=="nieuw")return;
+  if(sleep.soort=="tijd"){zetStreep(p.t);return}if(!sleep.bewogen&&Math.abs(e.clientX-sleep.x)<4)return;sleep.bewogen=true;
+  const r=vakel.getBoundingClientRect();if(e.clientX>r.right-30)vakel.scrollLeft+=14;else if(e.clientX<r.left+30)vakel.scrollLeft-=14;
+  if(sleep.soort=="vak"){sleep.t=p.t;const a=Math.min(sleep.t0,p.t),z=Math.max(sleep.t0,p.t);gekozen=new Set([...sleep.basis,...S.b.filter(b=>eind(b)>a&&b.t<z)]);toonBlok();return}
+  const b=sleep.b,o=sleep.buur;
+  if(sleep.soort=="rand"){let t=vastBijna(p.t,new Set([b,o]));if(sleep.kant=="r"){const max=o?sleep.bz-.5:S.b.filter(x=>x!==b&&x.t>=sleep.z-.01).reduce((m,x)=>Math.min(m,x.t),3600);t=klem(t,b.t+.5,max);b.seconden=t-b.t;if(o){o.t=t;o.seconden=sleep.bz-t}}else{const min=o?sleep.ba+.5:S.b.filter(x=>x!==b&&eind(x)<=sleep.a+.01).reduce((m,x)=>Math.max(m,eind(x)),0);t=klem(t,min,sleep.z-.5);b.t=t;b.seconden=sleep.z-t;if(o)o.seconden=t-o.t}$("bloksec").value=b.seconden.toFixed(2);$("blokbegin").value=b.t.toFixed(2)}
+  else{const d0=p.t-sleep.t,doel=vastBijna(sleep.a+d0,gekozen,b.seconden);const d=Math.max(doel-sleep.a,-Math.min(...sleep.van.values()));for(const[x,t]of sleep.van)x.t=t+d;$("blokbegin").value=b.t.toFixed(2)}maakLengte()};
+cvl.onpointerup=()=>{const s=sleep;sleep=null;if(s?.soort=="tijd"&&lopend()!=null){if(luisterStart!=null)$("luister").click();else speel()}if(s&&["rand","blok"].includes(s.soort)){if(s.bewogen){showOud=[...showOud.slice(-79),s.oud];showVerder=[];bewerk=null;S.b.forEach(b=>{b.t=rond(b.t);b.seconden=rond(b.seconden)});if(s.soort=="blok")maakPlaats(gekozen);naWijziging();return}if(gekozen.size>1){gekozen=new Set([s.b]);toonBlok()}}tekenLijn()};
+cvl.onpointercancel=()=>{if(sleep?.oud){S.b=sleep.oud;gekozen=new Set}sleep=null;naWijziging()};
+/* Klikt vast op de maat, op andere blokken en op de streep */
+function vastBijna(t,behalve,lengte=0){const pt=8/zoom,punten=[streep];for(const b of S.b)if(!behalve.has(b))punten.push(b.t,eind(b));let best=null,af=pt;for(const p of punten)for(const o of lengte?[0,lengte]:[0]){const d=Math.abs(p-o-t);if(d<af){af=d;best=p-o}}return Math.max(0,best??vastOp(t))}
+/* Rechtermuisknop */
+function toonMenu(e,l,kleur){const m=$("menu");m.replaceChildren(...l.filter(Boolean).map(([t,f,uit])=>{const b=document.createElement("button");b.textContent=t;b.disabled=!!uit;b.onclick=()=>{m.style.display="none";f()};return b}));if(kleur){const d=document.createElement("div");d.className="kleuren";d.style.padding="8px";kleurknoppen(d,D.kleuren,null,k=>{m.style.display="none";wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)))});m.prepend(d)}m.style.display="flex";m.style.left=Math.min(e.clientX,innerWidth-m.offsetWidth-8)+"px";m.style.top=Math.min(e.clientY,innerHeight-m.offsetHeight-8)+"px"}
+cvl.oncontextmenu=e=>{e.preventDefault();const p=opLijn(e),b=p.b,leeg=!plakbord.length;if(b){if(!gekozen.has(b))gekozen=new Set([b]);toonBlok();const n=gekozen.size,een=n==1;toonMenu(e,[["Knippen (Ctrl+X)",knipUit],["Kopieren (Ctrl+C)",kopieer],["Hier plakken",()=>plak(vastOp(p.t)),leeg],["Dupliceren (Ctrl+D)",dupliceer],[een?"Wissen (Delete)":`${n} blokken wissen (Delete)`,wisBlokken],een&&["In tweeen knippen",()=>splits(p.t)],een&&["Bewerken",bewerkBlok],een&&["Toon op laser",toonBlokLaser],een&&["Rek uit tot volgende blok",()=>{const v=S.b.filter(o=>o.t>=eind(b)-.01&&o!==b).reduce((m,o)=>Math.min(m,o.t),audio?audio.duration:eind(b));if(v>eind(b))wijzig(()=>b.seconden=v-b.t)}],een&&[b.middernacht?"Begint niet meer om 0:00":"Begint om 0:00",nulBlok]],[...gekozen].some(kleurbaar))}
+  else toonMenu(e,[["Streep hier zetten",()=>zetStreep(p.t)],["Hier spelen",()=>{zetStreep(p.t);speel()}],["Hier plakken (Ctrl+V bij streep)",()=>plak(vastOp(p.t)),leeg],["Alles kiezen (Ctrl+A)",()=>{gekozen=new Set(S.b);toonBlok()}],["Alles vanaf hier kiezen",()=>{gekozen=new Set(S.b.filter(b=>b.t>=p.t));toonBlok()}],["Lege stukken vullen met feestfiguren",()=>{let n;wijzig(()=>n=vulLeeg());meld(n?`${n} figuren toegevoegd.`:"Er zijn geen lege stukken van 4 seconden of langer.")}]])};
+cvl.ondblclick=e=>{const y=e.clientY-cvl.getBoundingClientRect().top,p=opLijn(e);if(y>=BY-4){if(p.b)bewerkBlok();return}if(!S.muziek||y<RH||y>GY)return;
+  const l=S.muziek.delen=S.muziek.delen||[],bij=l.find((d,i)=>d.t<=p.t&&(!l[i+1]||p.t<l[i+1].t)&&p.t-d.t<90/zoom),n=prompt(bij?"Nieuwe naam (leeg maken haalt het weg):":"Naam van dit songdeel, zoals Intro of Refrein:",bij?bij.naam:"");if(n===null)return;
+  if(bij){if(n.trim())bij.naam=n.trim().slice(0,30);else l.splice(l.indexOf(bij),1)}else if(n.trim()){l.push({t:vastOp(p.t),naam:n.trim().slice(0,30)});l.sort((a,b)=>a.t-b.t)}bewaar();tekenLijn()};
+function zoekDelen(m=S.muziek){ // rustige, gewone en harde stukken van minstens 8 maten
+  const maat=240/m.bpm,g=[],st=audio.sterkte;for(let t=m.eerste%maat;t+maat<=audio.duration;t+=4*maat){const d=st.slice(Math.floor(t*10),Math.floor((t+4*maat)*10));g.push([t,d.reduce((a,b)=>a+b,0)/(d.length||1)])}
+  const o=g.map(x=>x[1]).sort((a,b)=>a-b),laag=o[Math.floor(o.length/3)],hoog=o[Math.floor(o.length*2/3)],uit=[];for(const[t,v]of g){const n=hoog<laag*1.25?"Nummer":v<=laag?"Rustig":v>=hoog?"Hard":"Midden";if(!uit.length||(uit.at(-1).naam!=n&&t-uit.at(-1).t>=8*maat-.1))uit.push({t:uit.length?+t.toFixed(2):0,naam:n})}return uit}
+function vastOp(t){if(!$("vast").checked||!audio)return Math.round(t*10)/10;const m=lied(t),b=60/m.bpm;return Math.max(0,m.eerste+Math.round((t-m.eerste)/b)*b)}
+function zetStreep(t){streep=klem(t,0,Math.max(totaal()-5,audio?audio.duration:0));tekenLijn();tekenVoorbeeld();toonMaat()}
+
+/* ---- songtekst met tijden ---- */
+const tijdNaar=(u,m,s)=>(+u||0)*3600+ +m*60+ +String(s).replace(",",".").replace(":",".");
+function leesTijden(txt){const l=[];txt=txt.replace(/\r/g,"").replace(/^\uFEFF/,"");
+  if(txt.includes("-->")){for(const blok of txt.split(/\n\s*\n/)){const m=blok.match(/(?:(\d+):)?(\d+):(\d+[.,]\d+)\s*-->\s*(?:(\d+):)?(\d+):(\d+[.,]\d+)[^\n]*\n([\s\S]*)/);if(m)l.push({t:tijdNaar(m[1],m[2],m[3]),einde:tijdNaar(m[4],m[5],m[6]),tekst:m[7].replace(/<[^>]*>|\{[^}]*\}/g,"").replace(/\s+/g," ").trim()})}return l.sort((a,b)=>a.t-b.t)}
+  const o=txt.match(/\[offset:\s*([+-]?\d+)\s*\]/i),af=o?+o[1]/1000:0;
+  for(const r of txt.split("\n")){const m=[...r.matchAll(/\[(\d+):(\d+(?:[.:,]\d+)?)\]/g)];if(!m.length)continue;let rest=r.slice(m.at(-1).index+m.at(-1)[0].length),w=null;const wt=[...rest.matchAll(/<(\d+):(\d+(?:[.:,]\d+)?)>([^<]*)/g)];if(wt.length)w=wt.map(x=>[tijdNaar(0,x[1],x[2]),x[3].trim()]).filter(x=>x[1]);const tekst=rest.replace(/<[^>]*>/g," ").replace(/\s+/g," ").trim();
+    m.forEach((x,i)=>{const t=tijdNaar(0,x[1],x[2]),d=t-tijdNaar(0,m[0][1],m[0][2]);l.push({t:Math.max(0,t-af),tekst,woorden:w&&w.map(q=>[q[0]+d-af,q[1]])})})}
+  l.sort((a,b)=>a.t-b.t);l.forEach((x,i)=>x.einde=l[i+1]?l[i+1].t:x.t+5);return l.filter(x=>x.tekst)}
+const kaal=()=>$("songtekst").value.split("\n").map(r=>r.replace(/\[[^\]]*\]|<[^>]*>/g,"").trim()).filter(Boolean);
+function songStand(){const l=leesTijden($("songtekst").value),n=kaal().length;$("songzet").disabled=!l.length;$("songtik").disabled=!audio||!n;$("songlrc").disabled=!l.length;$("songstand").textContent=(audio&&nummers().length>1?`Voor nummer ${nummers().indexOf(songLied())+1}: ${titel(songLied())}. Een ander nummer? Zet eerst de streep daarin. `:"")+(l.length?`${l.length} regels met tijden gevonden, van ${klokTekst(l[0].t)} tot ${klokTekst(l.at(-1).t)}.`:n?audio?`${n} regels zonder tijden. Klik op Meetikken en geef op de muziek aan wanneer elke regel begint.`:`${n} regels zonder tijden. Kies eerst muziek, dan kun je ze meetikken.`:"Open een timingbestand (.lrc, .srt of .vtt), of plak hier de tekst van je nummer.")}
+$("songtekst").oninput=songStand;/* Tijden in een songtekst tellen vanaf het begin van het eigen nummer. */
+let songT=0,songVoor=null;const songLied=()=>nummers().find(m=>m.t==songT)||nummers()[0];
+$("songknop").onclick=()=>{songT=audio?lied(streep).t:0;const m=audio?songLied():null,k=m?m.naam+"@"+m.t:"";if(k!=songVoor){$("songtekst").value=m?.tekst||(m&&nummers().length==1?S.muziek.tekst:"")||(songVoor==null||songVoor==""?$("songtekst").value:"");songVoor=k}songStand();$("songdialoog").showModal()};
+$("songopen").onclick=()=>kiesBestand(".lrc,.srt,.vtt,.txt",async f=>{$("songtekst").value=await leesTekst(f);songStand()});
+async function leesTekst(f){const b=await f.arrayBuffer();try{return new TextDecoder("utf-8",{fatal:true}).decode(b)}catch{return new TextDecoder("windows-1252").decode(b)}}
+async function zetSongtekst(){const m=audio?songLied():null,af=m?m.t:0,slot=m?eindeLied(m):1e9,l=leesTijden($("songtekst").value).filter(x=>x.t<slot-af);if(!l.length)return;const v=klem(+$("songvroeg").value||0,-5,5),a=await vraag("karaoke",{regels:l,kleur:$("songkleur").waarde,hoofdletters:$("songhoofd").checked,kleuren:$("songwissel").checked});
+  let gevuld=0;wijzig(()=>{S.b=S.b.filter(b=>b.t<af-.6||b.t>=slot-.6||!b.karaoke&&!($("songvul").checked&&b.vulling));const n=new Set(a.blokken.map(b=>({...b,t:rond(Math.max(0,b.t-v+af)),karaoke:true})));S.b.push(...n);gekozen=new Set;maakPlaats(n);if($("songvul").checked)gevuld=m?vulLeeg(5,m,slot-1):vulLeeg(5)});if(m)m.tekst=$("songtekst").value;bewaar();if($("songdialoog").open)$("songdialoog").close();ga("show");streep=af;$("zoompas").click();
+  meld(`${l.length} regels op de tijdlijn gezet, verdeeld over ${a.blokken.length} beelden.${gevuld?` ${gevuld} figuren vullen de stiltes.`:""}${a.verschoven>.25?`\nBij snelle stukken staat tekst tot ${String(a.verschoven).replace(".",",")} seconde eerder of later in beeld.`:""}`)}
+$("songzet").onclick=zetSongtekst;$("songdicht").onclick=()=>$("songdialoog").close();
+$("songlrc").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([$("songtekst").value],{type:"text/plain"}));a.download=(audio?songLied().naam:"songtekst").replace(/\.\w+$/,"")+".lrc";a.click()};
+/* Meetikken */
+let tikregels=null,tiktijd=[];const lrcTijd=t=>`[${String(Math.floor(t/60)).padStart(2,"0")}:${(t%60).toFixed(2).padStart(5,"0")}]`;
+function tikStand(){const n=tiktijd.length;$("tiknu").textContent=n?tikregels[n-1]:"(wacht op de eerste regel)";$("tikstraks").textContent=n<tikregels.length?"Straks: "+tikregels[n]:"Dit was de laatste regel.";$("tiktel").textContent=`${n} van ${tikregels.length}`}
+function tikVanaf(t){const e=Date.now()/1000+.3;startGeluid(e,t);luisterStart=e-t}
+$("songtik").onclick=()=>{if(stand.loopt)vraag("uit");tikregels=kaal();tiktijd=[];$("songinvoer").hidden=true;$("tikvak").hidden=false;tikStand();stopGeluid();tikVanaf(songT)};
+function tikKlaar(bewaren){stopGeluid();$("songinvoer").hidden=false;$("tikvak").hidden=true;if(bewaren&&tiktijd.length)$("songtekst").value=tiktijd.map((t,i)=>lrcTijd(Math.max(0,t-songT))+tikregels[i]).join("\n")+(tiktijd.length<tikregels.length?"\n"+tikregels.slice(tiktijd.length).join("\n"):"");tikregels=null;songStand()}
+function tikRegel(){const t=lopend();if(t==null||tiktijd.length>=tikregels.length)return;tiktijd.push(t);tikStand()}
+function tikTerug(){if(!tiktijd.length)return;const t=tiktijd.pop();tikStand();tikVanaf(Math.max(songT,t-4))}
+$("tikhier").onclick=tikRegel;$("tikterug").onclick=tikTerug;$("tikklaar").onclick=()=>tikKlaar(true);$("tikstop").onclick=()=>tikKlaar(false);
+$("songdialoog").onclose=()=>{if(tikregels)tikKlaar(true)};
+/* Bestanden kiezen of op het venster laten vallen */
+const TEKSTBESTAND=/\.(lrc|srt|vtt)$/i;
+async function openBestanden(l,vervang){const liedjes=l.filter(f=>/^audio\//.test(f.type)||/\.(mp3|m4a|wav|flac|ogg|aac|opus)$/i.test(f.name)),teksten=l.filter(f=>TEKSTBESTAND.test(f.name));
+  if(!liedjes.length&&!teksten.length){meld("Laat hier muziek of een .lrc, .srt of .vtt bestand vallen.");return}
+  if(liedjes.length){const nieuw=await voegMuziek(liedjes,vervang);if(!nieuw)return;songT=nieuw[0].t}else songT=audio?lied(streep).t:0;
+  const kaalNaam=s=>s.replace(/\.\w+$/,"").toLowerCase();
+  for(const[i,f]of teksten.entries()){const m=audio?nummers().filter(m=>kaalNaam(m.naam)==kaalNaam(f.name)).at(-1)||(teksten.length==1?songLied():nummers()[Math.max(0,nummers().indexOf(songLied()))+(i?1:0)]):null;if(m)songT=m.t;$("songtekst").value=await leesTekst(f);songVoor=m?m.naam+"@"+m.t:"";if(leesTijden($("songtekst").value).length)await zetSongtekst();else{songStand();$("songdialoog").showModal();return}}}
+addEventListener("dragover",e=>{if([...e.dataTransfer.types].includes("Files"))e.preventDefault()});addEventListener("drop",e=>{if(e.dataTransfer.files.length){e.preventDefault();ga("show");openBestanden([...e.dataTransfer.files])}});
+
+/* ---- muziek ---- */
+let ctx,audio=null,pieken=[],bron=null,luisterStart=null,geplandVoor=null;
+const maakCtx=()=>{ctx=ctx||new AudioContext({latencyHint:"playback"});if(ctx.state=="suspended")ctx.resume();return ctx};
+const vertraging=()=>klem(+$("vertraging").value||0,-1,3);
+/* Meer nummers achter elkaar: elk nummer heeft een eigen begin, tempo en songtekst; het geluid is een samengevoegd bestand. */
+const titel=m=>m.naam.replace(/\.\w+$/,""),nummers=()=>{const m=S.muziek;if(!m)return[];if(!m.nummers?.length)m.nummers=[{t:0,naam:m.naam,bpm:m.bpm,eerste:m.eerste,tekst:m.tekst}];return m.nummers},lied=t=>nummers().filter(m=>m.t<=t+.02).at(-1)||nummers()[0],eindeLied=m=>nummers()[nummers().indexOf(m)+1]?.t??audio.duration;
+function toonMaat(){if(!audio||!S.muziek)return;const m=lied(streep);for(const[i,v]of[["songbpm",m.bpm],["songtel",rond(m.eerste-m.t)]])if(document.activeElement!=$(i))$(i).value=v}
+const MUZIEK="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.lrc,.srt,.vtt",voegToeKnop=vervang=>kiesBestand(MUZIEK,l=>{$("muziekdialoog").close();openBestanden(l,vervang)},true);
+$("muziek").onclick=()=>{if(!audio){voegToeKnop(false);return}toonMuziek();$("muziekdialoog").showModal()};
+function toonMuziek(){$("muzieklijst").replaceChildren(...nummers().map((m,i)=>{const d=document.createElement("div");d.style.padding="6px 0";d.textContent=`${i+1}. ${titel(m)}  (${klokTekst(m.t,0)} tot ${klokTekst(eindeLied(m),0)})`;return d}));$("muzieklaatste").hidden=nummers().length<2}
+$("muziekerbij").onclick=()=>voegToeKnop(false);$("muziekanders").onclick=()=>voegToeKnop(true);
+$("muzieklaatste").onclick=async()=>{const m=nummers().at(-1),rest=nummers().slice(0,-1);stopGeluid();const naam=await mengGeluid([{geluid:audio,t:0,stop:m.t}],m.t);if(!naam)return;S.muziek={...S.muziek,naam,nummers:rest,delen:(S.muziek.delen||[]).filter(d=>d.t<m.t-.01)};await haalMuziek();bewaar();toonMuziek();meld(`${titel(m)} is weg. Je beelden staan er nog.`)};
+/* Zet stukken geluid in een nieuw bestand en geeft de naam. */
+async function mengGeluid(stukken,tot,uitfaden){if(tot>3600){meld("Samen is dit langer dan 60 minuten. Dat is te lang.",true);return null}
+  const c=new OfflineAudioContext(tot>1500?1:2,Math.ceil(tot*44100),44100);for(const p of stukken){const s=c.createBufferSource(),g=c.createGain();s.buffer=p.geluid;s.connect(g).connect(c.destination);if(p.stop!=null&&p.geluid.duration>p.stop){if(uitfaden){g.gain.setValueAtTime(1,Math.max(0,p.stop-1.5));g.gain.linearRampToValueAtTime(0,p.stop)}s.start(0);s.stop(p.stop)}else s.start(p.t)}
+  const w=maakWav(await c.startRendering()),d=new Date,nr=[d.getMonth()+1,d.getDate(),d.getHours(),d.getMinutes(),d.getSeconds(),d.getMilliseconds()].map(x=>String(x).padStart(2,"0")).join("");
+  try{const r=await fetch(`/muziek/samen-${nr}.wav`,{method:"POST",headers:{"X-Sleutel":sleutel},body:w}),q=await r.json();if(!q.naam)throw 0;return q.naam}catch{meld("De muziek kon niet worden opgeslagen. Er is niets veranderd.",true);return null}}
+/* Voegt nummers toe achter de muziek die er al is. Geeft de nieuwe nummers, of null als het niet lukte. */
+async function voegMuziek(l,vervang){stopGeluid();if(vervang||!S.muziek||!audio){const oud=S.muziek,oudAudio=audio,oudPieken=pieken;if(!await laadMuziek(l[0])){S.muziek=oud;audio=oudAudio;pieken=oudPieken;klaarMuziek();return null}l=l.slice(1);if(!l.length){nummers();return nummers()}const eerst=nummers()[0],r=await voegMuziek(l);return[eerst,...(r||[])]}
+  const oud=audio,oudPieken=pieken,lijst=[...nummers()],delen=[...(S.muziek.delen||[])],stukken=[{geluid:oud,t:0}],nieuw=[];let t=Math.max(oud.duration,0);const terug=()=>{audio=oud;pieken=oudPieken;klaarMuziek();return null};
+  for(const f of l){$("muzieknaam").textContent=`${f.name} laden...`;let a;try{a=await ladenVan(await f.arrayBuffer())}catch{meld(`${f.name} is niet te lezen. Er is niets veranderd.`,true);return terug()}const m={t:rond(t),naam:f.name,bpm:a.bpm,eerste:rond(t+a.eerste)};delen.push(...zoekDelen({bpm:a.bpm,eerste:a.eerste}).map(d=>({...d,t:rond(d.t+t)})));stukken.push({geluid:audio,t});nieuw.push(m);t+=audio.duration}
+  $("muzieknaam").textContent="Nummers samenvoegen...";const naam=await mengGeluid(stukken,t);if(!naam)return terug();
+  S.muziek={...S.muziek,naam,delen,nummers:[...lijst,...nieuw]};await haalMuziek();bewaar();$("zoompas").click();meld(`${nieuw.map(titel).join(" en ")} toegevoegd. ${nieuw.length>1?"Het eerste begint":"Het begint"} op ${klokTekst(nieuw[0].t)}.`);return nieuw}
+async function laadMuziek(f){$("muzieknaam").textContent="Bezig met laden...";const b=await f.arrayBuffer();let a;try{a=await ladenVan(b.slice(0))}catch{$("muzieknaam").textContent="Dit bestand is niet te lezen";meld("De browser kan dit muziekbestand niet lezen. Is het een beveiligd of beschadigd bestand? Een gewone mp3, m4a of wav werkt.",true);return false}
+  let naam=f.name;try{const r=await fetch("/muziek/"+encodeURIComponent(f.name),{method:"POST",headers:{"X-Sleutel":sleutel},body:b});naam=(await r.json()).naam||naam}catch{}
+  S.muziek={naam,bpm:a.bpm,eerste:a.eerste,nummers:[{t:0,naam:f.name,bpm:a.bpm,eerste:a.eerste}]};S.muziek.delen=zoekDelen();klaarMuziek();bewaar();return true}
+async function ladenVan(b){const c=new OfflineAudioContext(1,1,44100),buf=await c.decodeAudioData(b),kan=[];for(let i=0;i<buf.numberOfChannels;i++)kan.push(buf.getChannelData(i));const n=buf.length,mono=new Float32Array(n);for(const k of kan)for(let i=0;i<n;i++)mono[i]+=k[i]/kan.length;
+  const m=ontleed(mono,buf.sampleRate);audio=buf;pieken=m.pieken;audio.sterkte=m.sterkte;return m}
+/*ONTLEED*/
+function ontleed(x,sr){ // golfvorm (200/s), sterkte (10/s), tempo en eerste tel
+  const n=x.length,ph=sr/200,np=Math.floor(n/ph),pieken=new Float32Array(np);let top=1e-6;for(let i=0;i<np;i++){let p=0;for(let j=Math.floor(i*ph),e=Math.floor((i+1)*ph);j<e;j+=2){const v=Math.abs(x[j]);if(v>p)p=v}pieken[i]=p;if(p>top)top=p}for(let i=0;i<np;i++)pieken[i]/=top;
+  const hop=sr/100,m=Math.floor(n/hop),bas=new Float64Array(m),rest=new Float64Array(m),k=1-Math.exp(-2*Math.PI*150/sr);let a=0,b=0;for(let i=0;i<m;i++){let s=0,r=0,c=0;for(let j=Math.floor(i*hop),e=Math.floor((i+1)*hop);j<e;j++,c++){a+=k*(x[j]-a);b+=k*(a-b);s+=b*b;const h=x[j]-a;r+=h*h}bas[i]=Math.sqrt(s/c);rest[i]=Math.sqrt(r/c)}
+  const ns=Math.floor(m/10),sterkte=[];for(let i=0;i<ns;i++){let s=0;for(let j=0;j<10;j++)s+=bas[i*10+j]**2+rest[i*10+j]**2;sterkte.push(+Math.sqrt(s/10).toFixed(5))}
+  const f=new Float64Array(m);for(const[e,w]of[[bas,3],[rest,1]]){let gem=0;for(const v of e)gem+=v/m;gem=gem||1;const o=new Float64Array(m);let sum=0;for(let i=2;i<m;i++)o[i]=Math.max(0,Math.log1p(8*e[i]/gem)-Math.log1p(8*e[i-2]/gem));
+    const u=new Float64Array(m);for(let i=0;i<m;i++){sum+=o[i];if(i>=41)sum-=o[i-41];u[i]=0;if(i>=20&&i-20<m)u[i-20]=Math.max(0,o[i-20]-sum/41)}let q=0;for(const v of u)q+=v*v/m;q=Math.sqrt(q)||1;for(let i=0;i<m;i++)f[i]+=w*u[i]/q}
+  if(m<600)return{pieken,sterkte,bpm:120,eerste:0};
+  const cor=l=>{const i=Math.floor(l),d=l-i;let s=0;for(let j=0;j+i+1<m;j++)s+=f[j]*(f[j+i]*(1-d)+f[j+i+1]*d);return s};let best=-1,ruw=120;
+  for(let t=70;t<180;t+=.5){const l=6000/t,s=(cor(l)+cor(2*l)+cor(4*l))*Math.exp(-.5*(Math.log2(t/122)/.7)**2);if(s>best){best=s;ruw=t}}
+  const g=new Float64Array(m);for(let i=2;i<m-2;i++)g[i]=.25*f[i-2]+.7*f[i-1]+f[i]+.7*f[i+1]+.25*f[i+2];let w=-1,bpm=ruw,eerste=0;
+  for(let t=ruw-1.5;t<ruw+1.5;t+=.02){const p=6000/t,c=Math.floor(m/p)-1;for(let q=0;q<p;q++){let s=0;for(let i=0;i<c;i++)s+=g[Math.floor(q+i*p)];s/=c;if(s>w){w=s;bpm=t;eerste=q/100}}}
+  return{pieken,sterkte,bpm:+bpm.toFixed(2),eerste:+eerste.toFixed(2)}}
+/*EINDE*/
+function klaarMuziek(){const m=S.muziek,ok=!!audio&&!!m;$("muzieknaam").textContent=ok?`${nummers().length>1?nummers().length+" nummers":titel(nummers()[0])} (${klokTekst(audio.duration,0)})`:"Nog geen muziek";for(const i of["automatisch","luister","songbpm","songtel","opmaat"])$(i).disabled=!ok;$("muziekweg").hidden=!m;if(ok)toonMaat();maakLengte()}
+let laadNr=0;async function haalMuziek(){const nr=++laadNr;audio=null;pieken=[];if(S.muziek){$("muzieknaam").textContent="Muziek laden...";try{const r=await fetch(`/muziek/${encodeURIComponent(S.muziek.naam)}`,{headers:{"X-Sleutel":sleutel}});if(!r.ok)throw 0;await ladenVan(await r.arrayBuffer());if(nr!=laadNr){audio=null;return}}catch{if(nr!=laadNr)return;meld("De muziek bij deze show is niet gevonden. Kies het nummer opnieuw.",true);S.muziek=null}}klaarMuziek()}
+$("muziekweg").onclick=()=>{laadNr++;stopGeluid();S.muziek=null;audio=null;klaarMuziek();bewaar()};
+function nieuweMaat(w){const m=lied(streep);Object.assign(m,w);if(m===nummers()[0])Object.assign(S.muziek,{bpm:m.bpm,eerste:m.eerste});document.activeElement?.blur();toonMaat();bewaar();tekenLijn()}
+$("songbpm").onchange=e=>{const v=+e.target.value;nieuweMaat(v>=40&&v<=220?{bpm:v}:{})};$("songtel").onchange=e=>{const v=+e.target.value;nieuweMaat(v>=0&&v<60?{eerste:rond(lied(streep).t+v)}:{})};
+function startGeluid(epoch,vanaf){stopBron();const c=maakCtx();const over=epoch-Date.now()/1000-(c.outputLatency||c.baseLatency||0)-vertraging();if(vanaf>=audio.duration)return;bron=c.createBufferSource();bron.buffer=audio;bron.connect(c.destination);if(over>=0)bron.start(c.currentTime+over,vanaf);else if(vanaf-over<audio.duration)bron.start(0,vanaf-over)}
+function stopBron(){if(bron){try{bron.stop()}catch{}bron=null}}function stopGeluid(){stopBron();luisterStart=null;geplandVoor=null}
+$("luister").onclick=()=>{if(stand.loopt){meld("Er loopt al een show.",true);return}const e=Date.now()/1000+.25;startGeluid(e,streep);luisterStart=e-streep};
+const lopend=()=>{const n=Date.now()/1000;if(stand.show&&!losseShow){let t=n-stand.show.nul+stand.show.basis;if(stand.show.herhaal&&t>duur())t=stand.show.basis<0?t:(t-stand.show.seek)%stand.show.herhaal+stand.show.seek;return n>=stand.show.begin-.3?t:null}if(luisterStart!=null){const t=n-luisterStart;if(audio&&t<audio.duration)return Math.max(0,t);stopGeluid()}return null};
+async function speel(){if(!S.b.length){meld("Je show is nog leeg. Klik onderaan beelden aan.",true);return}stopGeluid();if(audio)maakCtx();const tot=audio?audio.duration:duur();let v=streep;if(v>Math.max(tot,duur())-.6)v=0;clearTimeout(bewaarklok);const a=await vraag("speel",{stappen:stappen(tot),vanaf:v,titel:"Show",herhalen:$("herhaalshow").checked,muziek:!!audio});bewaar();start(a)}
+function start(a){losseShow=false;stand.show=a.show;stand.loopt=true;meldVervallen(a);if(audio){geplandVoor=a.show.nul;startGeluid(a.show.begin,a.show.seek)}}
+$("speel").onclick=speel;$("stop").onclick=()=>{const t=lopend();if(t!=null)streep=Math.max(0,t);stopGeluid();if(stand.loopt)vraag("uit");stand.show=null;tekenLijn()};
+$("opmaat").onclick=async()=>{if(!S.b.length)return;if(nummers().length>1){wijzig(()=>{const l=[...S.b].sort((a,b)=>a.t-b.t),aan=$("vast").checked;$("vast").checked=true;const e=l.map(eind),n=l.map(b=>vastOp(b.t));for(let i=1;i<n.length;i++)if(n[i]<=n[i-1])n[i]=n[i-1]+60/lied(n[i-1]).bpm;l.forEach((b,i)=>{const vast=l[i+1]&&l[i+1].t-e[i]<.05;b.t=rond(n[i]);const z=vast?n[i+1]:Math.max(n[i]+.5,vastOp(e[i]));b.seconden=rond(l[i+1]?Math.min(z,n[i+1])-n[i]:z-n[i])});$("vast").checked=aan});return}const a=await vraag("op_maat",{stappen:stappen(),bpm:S.muziek.bpm,eerste:S.muziek.eerste});wijzig(()=>S.b=uitStappen(a.stappen))};
+$("automatisch").onclick=async()=>{const tk=S.b.filter(b=>b.karaoke);if(tk.length){if(!confirm("Je songtekst blijft staan. De lege stukken worden gevuld met figuren op de maat; andere blokken verdwijnen. Doorgaan?"))return;let n;wijzig(()=>{S.b=tk;n=vulLeeg(4)});meld(`${n} figuren toegevoegd tussen de tekst.`);return}if(S.b.length&&!confirm("Dit vervangt je huidige show. Met Ctrl+Z kun je terug. Doorgaan?"))return;const a={stappen:[]},alles=[];for(const m of nummers()){const slot=eindeLied(m),q=await vraag("automatisch",{naam:m.naam,sterkte:audio.sterkte.slice(Math.round(m.t*10),Math.round(slot*10)),bpm:m.bpm,eerste:rond(m.eerste-m.t)});a.stappen.push(...q.stappen);alles.push(...uitStappen(q.stappen).map(b=>({...b,t:rond(b.t+m.t),seconden:rond(Math.min(b.seconden,slot-m.t-b.t))})).filter(b=>b.seconden>=.5))}wijzig(()=>{S.b=alles;gekozen=new Set;streep=0});$("zoompas").click();meld(`Show van ${a.stappen.length} beelden gemaakt. Pas aan wat je wilt en druk op Speel.`)};
+function vulShows(){const s=$("openshow"),o=(t,v,d)=>{const e=document.createElement("option");e.textContent=t;e.value=v;if(d)e.disabled=true;return e};s.replaceChildren(o("Show openen...",""),o("Nieuwe lege show","\0"),...D.sjablonen.map(n=>o("Aftelshow: "+n,n)),...(D.shows.length?[o("Bewaard:","",true)]:[]),...D.shows.map(n=>o(n,n)));s.selectedIndex=0;toonNaam()}
+/* Openen, opslaan onder dezelfde naam en verwijderen */
+function toonNaam(){const o=$("openshow").options[0];if(o)o.textContent=S.naam?`${S.naam}${S.vuil?" (niet opgeslagen)":""}`:"Show openen...";$("opslaan").classList.toggle("aan",!!S.vuil)}
+async function openShow(n){if(S.b.length&&S.vuil&&!confirm("Je laatste wijzigingen zijn nog niet opgeslagen. Toch een andere show openen?"))return;const a=n=="\0"?{stappen:[],muziek:null}:await vraag("open",{naam:n});stopGeluid();wijzig(()=>{S.b=uitStappen(a.stappen);gekozen=new Set;streep=0});S.naam=D.shows.includes(n)?n:null;S.muziek=a.muziek;$("songtekst").value=a.muziek?.tekst||"";await haalMuziek();bewaar(false);$("zoompas").click()}
+async function slaOp(naam){if(!S.b.length){meld("De show is nog leeg.");return}
+  let zelfde=naam&&naam==S.naam;if(!naam){naam=prompt("Naam van je show:",S.naam||"");if(!naam?.trim())return}
+  const v=()=>vraag("bewaar_als",{naam,stappen:stappen(),muziek:S.muziek,vervang:zelfde});let a=await v();
+  if(a.bestaat){if(a.bestaat!=S.naam&&!confirm(`Er is al een show "${a.bestaat}". Vervangen?`))return;zelfde=true;a=await v()}
+  S.naam=a.naam;D.shows=a.shows;vulShows();bewaar(false);meld(`Opgeslagen als ${a.naam}.`)}
+function toonShows(){const knop=(t,f)=>{const e=document.createElement("button");e.textContent=t;e.onclick=f;return e},rij=(naam,n,...extra)=>{const d=document.createElement("div");d.className="rij";d.style.padding="6px 0";const b=document.createElement("b");b.textContent=naam;b.style.flex=1;d.append(b);if(S.b.length)d.append(knop("Ervoor",()=>plakShow(n,true)),knop("Erna",()=>plakShow(n,false)));d.append(...extra);return d};
+  $("showlijst").replaceChildren(...D.shows.map(n=>rij(n,n,knop("Openen",()=>{$("showdialog").close();openShow(n)}),knop("Verwijderen",async()=>{if(!confirm(`Show "${n}" verwijderen?`))return;const a=await vraag("verwijder_show",{naam:n});D.shows=a.shows;if(S.naam==n){S.naam=null;bewaar()}vulShows();toonShows();meld(`${n} is verwijderd.`)}))),...(S.b.length?D.sjablonen.map(n=>rij("Aftelshow: "+n,n)):[]));if(!$("showlijst").children.length)$("showlijst").textContent="Je hebt nog geen shows opgeslagen."}
+/* Twee shows achter elkaar: beelden schuiven op en de muziek wordt een nieuw geluidsbestand. */
+function maakWav(buf){const n=buf.length,k=buf.numberOfChannels,u=new DataView(new ArrayBuffer(44+n*k*2)),tekst=(o,s)=>[...s].forEach((c,i)=>u.setUint8(o+i,c.charCodeAt(0)));tekst(0,"RIFF");u.setUint32(4,36+n*k*2,true);tekst(8,"WAVEfmt ");u.setUint32(16,16,true);u.setUint16(20,1,true);u.setUint16(22,k,true);u.setUint32(24,buf.sampleRate,true);u.setUint32(28,buf.sampleRate*k*2,true);u.setUint16(32,k*2,true);u.setUint16(34,16,true);tekst(36,"data");u.setUint32(40,n*k*2,true);
+  const uit=new Int16Array(u.buffer,44);for(let c=0;c<k;c++){const d=buf.getChannelData(c);for(let i=0;i<n;i++)uit[i*k+c]=Math.max(-1,Math.min(1,d[i]))*32767}return u.buffer}
+async function plakShow(naam,ervoor){if(S.vuil&&S.naam&&confirm(`Eerst je wijzigingen in "${S.naam}" opslaan?`))await slaOp(S.naam);
+  $("showdialog").close();stopGeluid();meld("Shows samenvoegen...");
+  const a=await vraag("open",{naam}),ander={b:uitStappen(a.stappen),m:a.muziek,naam},mijn={b:kopie(S.b),m:S.muziek,naam:S.naam||"mijn show"};
+  const haal=async m=>{if(!m)return null;const r=await fetch(`/muziek/${encodeURIComponent(m.naam)}`,{headers:{"X-Sleutel":sleutel}});if(!r.ok){meld("De muziek van een van de shows is niet gevonden. Er is niets veranderd.",true);throw new Error("muziek ontbreekt")}return new OfflineAudioContext(2,1,44100).decodeAudioData(await r.arrayBuffer())};
+  for(const d of[mijn,ander]){d.geluid=await haal(d.m);d.beeld=d.b.reduce((m,b)=>Math.max(m,eind(b)),0)}
+  const[een,twee]=ervoor?[ander,mijn]:[mijn,ander],af=$("muziekaf").checked,lengte=d=>Math.max(d.beeld,d.geluid?.duration||0),bij=rond(af?een.beeld:lengte(een)),tot=bij+lengte(twee);
+  let muziek=null;if(een.geluid||twee.geluid){if(tot>3600){meld("Samen is dit langer dan 60 minuten. Dat is te lang voor een show met muziek.",true);return}
+    const naam=await mengGeluid([[een,0],[twee,bij]].filter(([d])=>d.geluid).map(([d,t])=>({geluid:d.geluid,t,stop:d==een&&af?bij:null})),tot,true);if(!naam)return;
+    const delen=d=>d.m?.delen?.length?d.m.delen:[{t:0,naam:d.naam}],liedjes=(d,t)=>!d.m?[{t,naam:d.naam,bpm:120,eerste:t}]:(d.m.nummers?.length?d.m.nummers:[{t:0,naam:d.m.naam,bpm:d.m.bpm,eerste:d.m.eerste,tekst:d.m.tekst}]).map(m=>({...m,t:rond(m.t+t),eerste:rond(m.eerste+t)})),alle=[...liedjes(een,0).filter(m=>m.t<bij-.01),...liedjes(twee,bij)];
+    muziek={naam,bpm:alle[0].bpm,eerste:alle[0].eerste,nummers:alle,delen:[...delen(een).filter(x=>x.t<bij-.01),...delen(twee).map(x=>({...x,t:rond(x.t+bij)}))]}}
+  if(mijn.b.some(b=>b.middernacht))ander.b.forEach(b=>delete b.middernacht);
+  twee.b.forEach(b=>b.t=rond(b.t+bij));S.b=[...een.b,...twee.b];showOud=[];showVerder=[];S.naam=null;S.muziek=muziek;gekozen=new Set;streep=0;$("songtekst").value="";
+  naWijziging();await haalMuziek();$("zoompas").click();meld(`${twee.naam} begint op ${klokTekst(bij)}. Sla het resultaat op onder een nieuwe naam.`)}
+$("openshow").onchange=e=>{const n=e.target.value;e.target.selectedIndex=0;e.target.blur();if(n)openShow(n)};$("beheer").onclick=()=>{toonShows();$("showdialog").showModal()};$("opslaan").onclick=()=>slaOp(S.naam);
+$("bewaarals").onclick=()=>slaOp();
+async function middernacht(oefenen){stopGeluid();if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(),feest:$("feest").checked,oefenen});start(a);if(oefenen==null)meld("De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.")}
+$("oefen15").onclick=()=>middernacht(-15);$("klaarzetten").onclick=()=>middernacht(null);
+
+/* ---- instellen ---- */
+let formaatklok,formaatVast=0;const toonFormaat=v=>{document.querySelectorAll(".formaat").forEach(e=>e.value=v);document.querySelectorAll(".formaattekst").forEach(e=>e.textContent=v)};
+document.querySelectorAll(".formaat").forEach(e=>e.oninput=()=>{toonFormaat(e.value);formaatVast=Date.now()+6000;clearTimeout(formaatklok);formaatklok=setTimeout(()=>vraag("formaat",{formaat:+e.value}),400)});
+$("vertraging").onchange=e=>{e.target.value=vertraging();try{localStorage.vertraging=e.target.value}catch{}};try{$("vertraging").value=localStorage.vertraging||0}catch{}
+$("inlaser").onclick=async()=>{const a=await vraag("in_laser",{stappen:stappen()});if(confirm(`De laser krijgt een programma van ${a.beelden} beelden.${a.overgeslagen?` ${a.overgeslagen} beelden gaan niet mee (tekst, tekeningen of effecten).`:""}\nDit vervangt het programma dat nu in de laser staat. Doorgaan?`)){stopGeluid();vraag("in_laser",{stappen:stappen(),doen:true})}};
+let klaar=false;$("afsluiten").onclick=async()=>{klaar=true;stopGeluid();await vraag("stop");document.body.innerHTML='<p style="padding:40px;font-size:20px">De laser gaat uit en het programma stopt. Controleer of de laser donker is. Je kunt dit venster sluiten.</p>'};
+addEventListener("pagehide",()=>{if(!klaar)navigator.sendBeacon("/dicht?s="+encodeURIComponent(sleutel),"{}")});
+
+/* ---- toetsen ---- */
+addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!["range","checkbox"].includes(e.target.type);if(e.ctrlKey&&e.key.toLowerCase()=="s"){e.preventDefault();if(tab=="show"&&!document.querySelector("dialog[open]")&&!e.repeat)slaOp(e.shiftKey?null:S.naam);return}if($("showdialog").open||$("muziekdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}return}if($("naamdialoog").open)return;if($("songdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}if(tikregels){if(e.key==" "||e.key=="Enter"){if(!e.repeat)tikRegel();e.preventDefault()}else if(e.key=="Backspace"){tikTerug();e.preventDefault()}}return}if($("camdialoog").open){if(e.key=="Escape"){camloopt=false;vraag("uit")}return}
+  if(e.key=="Escape"){stopGeluid();vraag("uit");e.preventDefault();return}
+  if(tab=="tekst"&&e.ctrlKey&&e.key=="Enter"){toonTekst(false);return}if(typt)return;if(e.target.type=="range"&&e.key.startsWith("Arrow"))return;
+  if(e.ctrlKey&&e.key.toLowerCase()=="z"){if(tab=="tekenen")e.shiftKey?volgende():vorige();if(tab=="show")herstelShow(e.shiftKey);e.preventDefault();return}if(e.ctrlKey&&tab=="show"&&!e.altKey){const f={x:knipUit,c:kopieer,v:()=>plak(),d:dupliceer,y:()=>herstelShow(true),a:()=>{gekozen=new Set(S.b);toonBlok()}}[e.key.toLowerCase()];if(f){f();e.preventDefault()}return}if(e.ctrlKey&&tab=="tekenen"&&/^[yd]$/i.test(e.key)){e.key.toLowerCase()=="y"?volgende():dubbel();e.preventDefault();return}if(e.ctrlKey||e.altKey||e.metaKey)return;
+  if(e.key=="Backspace"&&tab!="show"&&tab!="tekenen"){vraag("donker");e.preventDefault();return}
+  if(tab=="live"){const p={ArrowLeft:-1,ArrowRight:1,ArrowUp:-10,ArrowDown:10}[e.key];
+    if(e.target.tagName=="BUTTON"&&!e.target.classList.contains("vak")&&(e.key==" "||e.key=="Enter"))return;
+    if(p){loop(p);e.preventDefault()}else if(e.key==" "||e.key=="Enter"){if(!e.repeat)vuur(Math.max(0,actief));e.preventDefault()}else if(e.key=="-"){if(!e.repeat)tik()}
+    else if(e.key=="PageDown"||e.key=="PageUp"){const p=paginas();pagina=p[(p.indexOf(pagina)+(e.key=="PageDown"?1:p.length-1))%p.length];actief=-1;vulLive();e.preventDefault()}else{const i=TOETS.indexOf(e.key.toLowerCase());if(e.key.length==1&&i>=0&&!e.repeat)vuur(i)}}
+  if(tab=="tekenen"){if(e.key=="Enter"){if(e.target.tagName!="BUTTON"||e.target.id=="toontekening")toonTekening(),e.preventDefault()}else if(e.key=="Delete"||e.key=="Backspace"){vw[kies]?voorwerpWeg():e.key=="Backspace"&&vorige();e.preventDefault()}
+    else if(e.key.startsWith("Arrow")&&vw[kies]){const s=e.shiftKey?30:8;onthoud();schuif(vw[kies],e.key=="ArrowLeft"?-s:e.key=="ArrowRight"?s:0,e.key=="ArrowUp"?s:e.key=="ArrowDown"?-s:0);tekenVlak();e.preventDefault()}}
+  if(tab=="show"){if(e.key==" "){lopend()!=null?$("stop").click():speel();e.preventDefault()}if((e.key=="Delete"||e.key=="Backspace")&&gekozen.size){wisBlokken();e.preventDefault()}if(e.key=="ArrowLeft"||e.key=="ArrowRight"){zetStreep(streep+(e.key=="ArrowLeft"?-1:1)*(e.shiftKey?5:1));zorgZichtbaar(streep);e.preventDefault()}}});
+
+/* ---- stand volgen ---- */
+let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const r=await fetch("/stand",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;stand=n;toonLaser(n);$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
+    if(n.formaat&&Date.now()>formaatVast)toonFormaat(n.formaat);
+    const w=n.show&&n.show.begin-Date.now()/1000;$("klaartekst").textContent=w>10?`Begint over ${w>3600?Math.floor(w/3600)+" uur en ":""}${Math.floor(w%3600/60)} min ${Math.floor(w%60)} sec.`:""}
+  catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}setTimeout(volg,300)}
+let vorig=null;function lus(){const t=lopend();if(t!=null&&tab=="show"){const x=t*zoom;if(!sleep&&(x<vakel.scrollLeft||x>vakel.scrollLeft+vakel.clientWidth-40))vakel.scrollLeft=x-60;tekenLijn();tekenVoorbeeld()}else if(vorig!=null&&tab=="show"){tekenLijn();tekenVoorbeeld()}vorig=t;
+  const f=((Date.now()/1000-maatnul)*(+$("bpm").value||120)/60)%1;$("maatlamp").style.background=f<.2?KLEUR.groen:"#444";requestAnimationFrame(lus)}
+document.addEventListener("change",e=>{if(e.target.type=="range"||e.target.type=="checkbox")e.target.blur()});
+addEventListener("resize",()=>{tekenVlak();tekenPad();maakLengte();hertekenStraks()});
+(async()=>{D=await vraag("start");taal(D.taal,false);S=D.show;S.b=uitStappen(S.stappen);L=D.live;kleurknoppen($("livekleur"),["eigen",...D.kleuren],L.kleur,k=>{L.kleur=k;liveAnders()});kleurknoppen($("tekstkleur"),[...D.kleuren,"regenboog"],"geel",()=>{for(const k in kaarten)delete kaarten[k].kleur;tekstAnders()});kleurknoppen($("penkleur"),D.kleuren,"groen",k=>{if(vw[kies]){onthoud();vw[kies].forEach(l=>l[0]=KNR[k]);tekenVlak()}if(pal=="lucide")vulPalet()});
+  kleurknoppen($("kaartkleur"),D.kleuren,"geel",k=>kaartAnders({kleur:k}));for(const i of["tekstbeweging","tekenbeweging","kaartbeweging","blokbeweging"])$(i).replaceChildren(...D.bewegingen.map(n=>{const o=document.createElement("option");o.value=n;o.textContent=n;return o}));
+  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3,4,5].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();zetSlot(true);ga("instellen");haalLucide().catch(()=>{});await haalMuziek();volg();lus()})();
+</script></body></html>
+'''
+
+
+if __name__ == "__main__":
+    main()
