@@ -1104,7 +1104,7 @@ class Laser(threading.Thread):
         self.size = None
         self.in_show = False
         self.want_size = None      # gevraagd projectieformaat, wordt tussendoor ingesteld
-        self.drawn = False         # staat er een zichtbare tekening in het geheugen van de laser?
+        self.drawn = True          # kan er een zichtbare tekening in het geheugen van de laser staan?
         self.confirm = 0           # na een animatie nog een keer de tekenstand kiezen
         self.mode = None           # stand waarin wij de laser het laatst zetten
 
@@ -1199,6 +1199,7 @@ class Laser(threading.Thread):
             write_log(f"{describe(command)} ({time.monotonic() - started:.2f} s)")
         client.send = logged_send
         self.client, self.is_on, self.ever = client, reply.device_on, True
+        self.drawn = True                               # onbekend wat er nog in staat van een vorige keer
         self.name, self.connected_to = target.get("naam") or DEVICE_NAME, target["adres"]
         if not self.address:
             write_json(LASER_FILE, {"naam": self.name, "adres": self.connected_to})
@@ -1301,7 +1302,7 @@ class Laser(threading.Thread):
                 if not await self.pause(time.monotonic() + 3.5):
                     return
         await self.client.send(OFF)
-        self.is_on = False
+        self.is_on, self.mode, self.drawn = False, None, True
         self.report("Test klaar. Kies bij Instellen welke manier werkte.", "uit")
 
     async def transmit(self, command):
@@ -1314,7 +1315,7 @@ class Laser(threading.Thread):
                 await self.send_calm(step)
             self.is_on, self.mode, self.confirm, self.drawn = True, 8, 2, len(command) > 100
             return
-        if command.startswith("C0C1C2C3") and int(command[8:10], 16) in EFFECT_MODES and self.mode == 8 and self.drawn:
+        if command.startswith("C0C1C2C3") and int(command[8:10], 16) in EFFECT_MODES and self.drawn:
             await self.client.send(dark_command())
             self.drawn = False
         await self.client.send(command)
@@ -2573,7 +2574,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor 0:00...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 24 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 25 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
