@@ -52,7 +52,7 @@ The program opens on the **Settings** page and searches for your laser by itself
 
 ## Count down to midnight
 
-1. Open a countdown show, or your own show, and click **Arm for midnight...**.
+1. Open a countdown show, or your own show, and click **Arm show...**.
 2. Check where midnight falls on the timeline and which moment it should be. The window shows exactly when the show starts.
 3. Click **Arm show**. Leave the program, the computer and the laser on, and switch off sleep mode.
 
