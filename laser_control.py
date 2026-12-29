@@ -39,7 +39,7 @@ from lightelf.client import LaserClient
 from lightelf.hershey import load_font, render_text_segments
 from lightelf.native import EFFECTS_PER_FAMILY, effect_commands
 from lightelf.program import MAX_SCENES, Scene, addressable, enter_command, scenes_command
-from lightelf.protocol import point_play_command, mode_command, parse_device_state, power_command
+from lightelf.protocol import mode_command, parse_device_state, power_command
 from shows import choreo, icons
 
 DEVICE_NAME = "TD5322A"  # begin van de bluetooth-naam van de laser
@@ -511,52 +511,37 @@ def full_commands(cue):
     return [cue.commands[0], select(8, speed=51 if cue.cnf and any(cue.cnf) else 50)]
 
 
-EXIT_WAYS = {1: "korte stukjes", 2: "uit, even wachten en aan", 3: "twee keer kiezen", 4: "uit, tekenen, aan", 5: "stopopdracht"}
-exit_way = {"manier": 1}                     # wordt bij het starten ingelezen
-
-
-SCENE_MAX = 5                                # tienden van seconden
-
-
-def shorten(command):
-    """Alleen het laatste figuur van een reeks, hoogstens een halve seconde. None als de reeks al kort genoeg is.
-
-    Type 1 maakt figuren eerst af voordat hij naar de tekenstand gaat: bij 25 seconden lijkt hij te hangen.
-    """
-    data = bytes.fromhex(command)
-    scenes = [bytearray(data[i:i + 16]) for i in range(6, len(data) - 4, 16)]      # tijd staat op plek 13
-    if max(s[13] for s in scenes) <= SCENE_MAX and sum(s[13] for s in scenes) <= 16:
-        return None
-    scenes[-1][13] = min(scenes[-1][13], SCENE_MAX)
-    return (data[:4] + b"\x81" + data[5:6] + scenes[-1] + data[-4:]).hex().upper()
+EXIT_WAYS = {1: "een keer kiezen", 2: "twee keer kiezen", 3: "twee keer kiezen met een pauze"}
+exit_way = {"manier": 3}                     # wordt bij het starten ingelezen
 
 
 def bridge():
-    """Een cirkel in de figurenstand, in korte stukjes: vandaar kan de laser snel naar een andere stand."""
-    return [scenes_command([Scene(FIGURES["cirkels en spiralen"], 1, SCENE_MAX / 10, figure_channels(0, 60))]), enter_command()]
+    """Een cirkel in de figurenstand, om een ingebouwde animatie opnieuw te laten beginnen."""
+    return [scenes_command([Scene(FIGURES["cirkels en spiralen"], 1, 25, figure_channels(0, 60))]), enter_command()]
 
 
-def leave_effect(frame, way=None, figures=None):
+def leave_effect(frame, way=None):
     """Opdrachten (en pauzes in seconden) om van iets bewegends bij een tekening te komen.
 
-    figures: de opdracht van de figuren die nu lopen, of None bij een ingebouwde animatie of scrolltekst.
+    Met een webcam nagegaan op type 1: eerst de tekenstand kiezen en dan pas de tekening sturen.
+    Andersom negeert de laser de tekenstand en blijft het figuur staan.
     """
     way = way or exit_way["manier"]
-    if way == 1:
-        # De korte figuren gaan pas in als de figurenstand opnieuw gekozen wordt; anders loopt het lange figuur door.
-        short = shorten(figures) if figures else None
-        first = ([short, enter_command()] if short else []) if figures else bridge()
-        return [*first, frame, SELECT_DRAW]
-    return {2: [OFF, 0.9, ON, 0.3, frame, SELECT_DRAW],
-            3: [SELECT_DRAW, 0.5, SELECT_DRAW, frame], 4: [OFF, frame, SELECT_DRAW, ON],
-            5: [point_play_command(""), SELECT_DRAW, frame]}[way]
+    return {1: [SELECT_DRAW, frame], 2: [SELECT_DRAW, SELECT_DRAW, frame], 3: [SELECT_DRAW, 0.5, SELECT_DRAW, frame]}[way]
 
 
-def leave_extra(frame, figures=None):
+def leave_extra(frame):
     """Hoeveel seconden dat langer duurt dan alleen de tekening en de stand."""
-    steps = leave_effect(frame, figures=figures)
+    steps = leave_effect(frame)
     return (show.cue_seconds([s for s in steps if isinstance(s, str)]) + sum(s for s in steps if not isinstance(s, str))
             - show.cue_seconds([frame, SELECT_DRAW]))
+
+
+def dark_command():
+    """Een lege tekening: anders flitst de vorige tekst op als de laser weer naar de tekenstand gaat."""
+    dark = show.blackout(0, "donker")
+    show.encode(dark)
+    return dark.commands[0]
 
 
 def prepare_cues(cues, first=None):
@@ -577,7 +562,9 @@ def prepare_cues(cues, first=None):
             cue.hold = show.cue_seconds(cue.commands) - show.command_seconds(cue.commands[0]) if same and figure else 0
             cue.send_start = cue.at + cue.hold - cue.seconds
             if done and not figure and done[-1].kind in (show.BUILTIN, "los"):
-                cue.send_start -= max(0, leave_extra(cue.commands[0], done[-1].commands[0] if done[-1].kind == show.BUILTIN else None))
+                cue.send_start -= max(0, leave_extra(cue.commands[0]))
+            if done and figure and done[-1].kind == show.FRAME:
+                cue.send_start -= show.command_seconds(dark_command()) + show.COMMAND_GAP_SECONDS
             short = show.COMMAND_GAP_SECONDS + show.MIN_SLACK_SECONDS - (
                 cue.send_start - done[-1].at - done[-1].hold) if done else 0
             if short <= 0:
@@ -1117,7 +1104,7 @@ class Laser(threading.Thread):
         self.size = None
         self.in_show = False
         self.want_size = None      # gevraagd projectieformaat, wordt tussendoor ingesteld
-        self.figures = None        # de laatst verstuurde figuren
+        self.drawn = False         # staat er een zichtbare tekening in het geheugen van de laser?
         self.confirm = 0           # na een animatie nog een keer de tekenstand kiezen
         self.mode = None           # stand waarin wij de laser het laatst zetten
 
@@ -1292,41 +1279,47 @@ class Laser(threading.Thread):
             self.client.write_delay = 0.03
 
     async def exit_test(self):
-        """Toont elk cijfer twee keer: na een laseranimatie en na een figuur. Elk cijfer is een andere overgang."""
+        """Per manier twee letters: een na een laseranimatie en een na een figuur. Elke letter is anders."""
         await self.connect()
         effect = effect_commands("animation", 6, speed=70, clear_playback=False)
         figure = [scenes_command([Scene(FIGURES["cirkels en spiralen"], 1, 25, figure_channels(60, 60))]), enter_command()]
+        letters = iter("ABCDEF")
+        await self.client.send(ON)
         for way in EXIT_WAYS:
             for name, moving in (("dansende man", effect), ("draaiend figuur", figure)):
-                self.report(f"Test {way} van {len(EXIT_WAYS)}: eerst {name}, dan hoort er een {way} te staan", "bezig")
-                for command in [ON, *moving]:
+                letter = next(letters)
+                self.report(f"Test {way} van {len(EXIT_WAYS)}: eerst {name}, dan hoort er een {letter} te staan", "bezig")
+                for command in [dark_command(), *moving]:
                     await self.client.send(command)
-                if not await self.pause(time.monotonic() + 2.5):
+                if not await self.pause(time.monotonic() + 3):
                     return
-                frame = cue_commands(show.frame(0, str(way), text_points(str(way), "groen", 300)))[0]
-                for command in leave_effect(frame, way, figure[0] if moving is figure else None):
+                frame = cue_commands(show.frame(0, letter, text_points(letter, "groen", 300)))[0]
+                for command in leave_effect(frame, way):
                     await self.send_calm(command)
+                write_log(f"   nu hoort {letter} er te staan")
                 self.is_on, self.mode = True, None
-                if not await self.pause(time.monotonic() + 2.5):
+                if not await self.pause(time.monotonic() + 3.5):
                     return
         await self.client.send(OFF)
         self.is_on = False
-        self.report("Test klaar. Kies bij Instellen welk cijfer je twee keer zag.", "uit")
+        self.report("Test klaar. Kies bij Instellen welke manier werkte.", "uit")
 
     async def transmit(self, command):
         """Verstuurt een opdracht, en slaat het kiezen van de tekenstand over als we daar al in staan."""
         if command == SELECT_DRAW and self.mode == 8:
             return
         if self.mode in EFFECT_MODES and command.startswith("F0F1F2F3"):
-            figures = self.figures if self.mode == 7 else None
             self.mode = None
-            for step in leave_effect(command, figures=figures):
+            for step in leave_effect(command):
                 await self.send_calm(step)
-            self.is_on, self.mode, self.confirm = True, 8, 2
+            self.is_on, self.mode, self.confirm, self.drawn = True, 8, 2, len(command) > 100
             return
+        if command.startswith("C0C1C2C3") and int(command[8:10], 16) in EFFECT_MODES and self.mode == 8 and self.drawn:
+            await self.client.send(dark_command())
+            self.drawn = False
         await self.client.send(command)
-        if command.startswith("D0D1D2D3"):
-            self.figures = command
+        if command.startswith("F0F1F2F3"):
+            self.drawn = len(command) > 100
         if command == ON:
             self.is_on, self.mode = True, None
         elif command.startswith("C0C1C2C3"):
@@ -1352,7 +1345,7 @@ class Laser(threading.Thread):
             # Figuren verschijnen al bij de eerste opdracht, tekeningen iets na de laatste.
             lead = show.command_seconds(commands[0]) if cue.kind == show.BUILTIN else show.cue_seconds(commands) + 0.2
             if self.mode in EFFECT_MODES and cue.kind in (show.FRAME, show.BLACKOUT):
-                lead += max(0, leave_extra(commands[0], self.figures if self.mode == 7 else None))
+                lead += max(0, leave_extra(commands[0]))
             earliest = time.monotonic() + show.COMMAND_GAP_SECONDS + lead
             count = math.ceil((earliest - beat["nul"]) / interval)
             until = beat["nul"] + count * interval - lead
@@ -1549,7 +1542,7 @@ class Laser(threading.Thread):
 SHOW_DIR = ROOT / "shows_eigen"
 NAMES = ROOT / "eigen_namen.json"
 LANGUAGE_FILE = ROOT / "eigen_taal.json"
-EXIT_FILE = ROOT / "eigen_overgang3.json"
+EXIT_FILE = ROOT / "eigen_overgang4.json"
 PHOTOS = ROOT / "eigen_fotos"
 THUMBS = ROOT / "thumbs"
 EXTRA = ROOT / "lightelf_laser" / "custom_components" / "lightelf_laser"     # plaatjes, los te downloaden
@@ -2580,11 +2573,11 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor 0:00...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 23 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 24 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
-<div class="kaart"><h2>Afsluiten</h2><p class="uitleg">Zet de laser uit en stopt het programma. Het venster sluiten doet hetzelfde.</p><p><button id="afsluiten">Laser uit en afsluiten</button></p></div><div class="kaart"><h2>Van beweging naar tekst</h2><p class="uitleg">Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van ongeveer een minuut. Je ziet steeds iets bewegen en daarna hoort een cijfer te komen: twee keer 1, twee keer 2, tot en met 5. Klik het laagste cijfer aan dat je allebei de keren goed zag.</p><div class="rij" style="margin-top:10px"><button class="hoofd" id="overgangtest">Test starten</button><span>Ik zag:</span><span id="overgang" style="display:flex;gap:6px"></span></div></div></section>
+<div class="kaart"><h2>Afsluiten</h2><p class="uitleg">Zet de laser uit en stopt het programma. Het venster sluiten doet hetzelfde.</p><p><button id="afsluiten">Laser uit en afsluiten</button></p></div><div class="kaart"><h2>Van beweging naar tekst</h2><p class="uitleg">Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van een minuut. Je ziet steeds iets bewegen en daarna een letter. Manier 1 toont A en B, manier 2 toont C en D, manier 3 toont E en F. Kies de laagste manier waarvan je beide letters goed zag; die is het snelst.</p><div class="rij" style="margin-top:10px"><button class="hoofd" id="overgangtest">Test starten</button><span>Manier:</span><span id="overgang" style="display:flex;gap:6px"></span></div></div></section>
 </main>
 <div id="melding" role="alert"></div><div id="menu"></div>
 <dialog id="tekortdialoog" style="width:820px"><h2 style="margin-top:0">Deze beelden passen niet in de tijd</h2><p class="uitleg">De laser krijgt een beeld via bluetooth, en dat duurt soms langer dan het beeld ervoor in beeld is. Deze beelden slaat hij over. Maak het genoemde blok langer, of kies een eenvoudiger beeld.</p><div id="tekortlijst" style="max-height:50vh;overflow:auto"></div><p class="uitleg">Weghalen verandert niets aan wat je op de muur ziet: het beeld ervoor blijft dan staan, precies zoals nu.</p><div class="rij" style="margin-top:14px"><button id="tekortweg">Allemaal weghalen</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="nuldialoog" style="width:640px"><h2 style="margin-top:0">Klaarzetten voor 0:00</h2>
@@ -3243,6 +3236,9 @@ Luister en klik bij de eerste regel|Listen and click at the first line
 Nu begint de eerste regel (spatie)|The first line starts now (space)
 Loopt alles even ver achter of voor? Dan heeft je muziekbestand een ander intro dan het timingbestand. Zet de eerste regel goed, dan schuift de rest mee.|Is everything early or late by the same amount? Then your music file has a different intro than the timing file. Set the first line right and the rest moves along.
 Met deze verschuiving valt alle tekst buiten het nummer.|With this shift, all text falls outside the song.
+Manier:|Method:
+Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van een minuut. Je ziet steeds iets bewegen en daarna een letter. Manier 1 toont A en B, manier 2 toont C en D, manier 3 toont E en F. Kies de laagste manier waarvan je beide letters goed zag; die is het snelst.|Does the laser get stuck when text should follow something that moves? Run this one-minute test. Each time you see something move, then a letter. Method 1 shows A and B, method 2 shows C and D, method 3 shows E and F. Choose the lowest method that showed both letters correctly; it is the fastest.
+Test klaar. Kies bij Instellen welke manier werkte.|Test done. In Settings, choose the method that worked.
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -3260,7 +3256,7 @@ const ZINNEN=[
 [/^type (\S+) versie (\S+) wordt niet ondersteund$/,"type $1 version $2 is not supported"],
 [/^Projectieformaat van (\d+) naar (\d+)$/,"Projection size from $1 to $2"],
 [/^Formaat aanpassen lukt niet: (.*)$/s,(m,a)=>"Could not change the size: "+tr(a)],
-[/^Test (\d) van (\d): eerst (.*), dan hoort er een (\d) te staan$/,(m,a,b,c,d)=>`Test ${a} of ${b}: first ${tr(c)}, then you should see a ${d}`],
+[/^Test (\d) van (\d): eerst (.*), dan hoort er een (\w) te staan$/,(m,a,b,c,d)=>`Test ${a} of ${b}: first ${tr(c)}, then you should see a ${d}`],
 [/^Deze tekens kan de laser niet tekenen: (.*)$/,"The laser cannot draw these characters: $1"],
 [/^Deze SVG lukt niet: (.*)$/s,(m,a)=>"This SVG does not work: "+tr(a)],
 [/^Er ging iets mis \((.*)\)\.$/s,"Something went wrong ($1)."],
@@ -3846,7 +3842,7 @@ document.addEventListener("change",e=>{if(e.target.type=="range"||e.target.type=
 addEventListener("resize",()=>{tekenVlak();tekenPad();maakLengte();hertekenStraks()});
 (async()=>{D=await vraag("start");taal(D.taal,false);S=D.show;S.b=uitStappen(S.stappen);L=D.live;kleurknoppen($("livekleur"),["eigen",...D.kleuren],L.kleur,k=>{L.kleur=k;liveAnders()});kleurknoppen($("tekstkleur"),[...D.kleuren,"regenboog"],"geel",()=>{for(const k in kaarten)delete kaarten[k].kleur;tekstAnders()});kleurknoppen($("penkleur"),D.kleuren,"groen",k=>{if(vw[kies]){onthoud();vw[kies].forEach(l=>l[0]=KNR[k]);tekenVlak()}if(pal=="lucide")vulPalet()});
   kleurknoppen($("kaartkleur"),D.kleuren,"geel",k=>kaartAnders({kleur:k}));for(const i of["tekstbeweging","tekenbeweging","kaartbeweging","blokbeweging"])$(i).replaceChildren(...D.bewegingen.map(n=>{const o=document.createElement("option");o.value=n;o.textContent=n;return o}));
-  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3,4,5].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();ga("instellen");controleStraks();haalLucide().catch(()=>{});await haalMuziek();volg();lus()})();
+  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();ga("instellen");controleStraks();haalLucide().catch(()=>{});await haalMuziek();volg();lus()})();
 </script></body></html>
 '''
 
