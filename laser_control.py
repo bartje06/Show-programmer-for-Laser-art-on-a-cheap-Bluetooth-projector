@@ -48,6 +48,7 @@ MAX_SCROLL_BYTES = 600  # langere scrolltekst bleef op de laser leeg
 ROOT = Path(__file__).resolve().parent
 OWN_SHOW = ROOT / "eigen_show.json"
 OWN_GRID = ROOT / "eigen_raster.json"
+LOG_FILE = ROOT / "eigen_log.txt"            # wat er naar de laser ging, om problemen uit te zoeken
 LASER_FILE = ROOT / "eigen_laser.json"       # het adres van de laser, na de eerste keer zoeken
 DATA_FILE = ROOT / "figures.json"            # figuren en aftelshow uit het project van amirldn, kant en klaar
 ON = power_command(True, cmd_new_type=False)
@@ -542,7 +543,9 @@ def leave_effect(frame, way=None, figures=None):
     """
     way = way or exit_way["manier"]
     if way == 1:
-        first = [c for c in [shorten(figures)] if c] if figures else bridge()
+        # De korte figuren gaan pas in als de figurenstand opnieuw gekozen wordt; anders loopt het lange figuur door.
+        short = shorten(figures) if figures else None
+        first = ([short, enter_command()] if short else []) if figures else bridge()
         return [*first, frame, SELECT_DRAW]
     return {2: [OFF, 0.9, ON, 0.3, frame, SELECT_DRAW],
             3: [SELECT_DRAW, 0.5, SELECT_DRAW, frame], 4: [OFF, frame, SELECT_DRAW, ON],
@@ -1200,6 +1203,14 @@ class Laser(threading.Thread):
             except Exception:
                 pass
             raise
+        write_log(f"verbonden met {target['adres']}")
+        plain_send = client.send
+
+        async def logged_send(command):
+            started = time.monotonic()
+            await plain_send(command)
+            write_log(f"{describe(command)} ({time.monotonic() - started:.2f} s)")
+        client.send = logged_send
         self.client, self.is_on, self.ever = client, reply.device_on, True
         self.name, self.connected_to = target.get("naam") or DEVICE_NAME, target["adres"]
         if not self.address:
@@ -1451,7 +1462,7 @@ class Laser(threading.Thread):
                     todo.pop(0)
                     if self.confirm and self.mode == 8 and not (cue.cnf and any(cue.cnf)):
                         # Voor de zekerheid: anders blijft bij een gemiste opdracht de hele rest van de show hangen.
-                        until = time.monotonic() - zero + 0.9
+                        until = time.monotonic() - zero + 0.6
                         if (todo[0].send_start if todo else end) > until:
                             await self.transmit(select(8, speed=51))
                             self.confirm -= 1
@@ -1553,6 +1564,27 @@ def default_names():
     names = {f"effect:animaties:{n}": {"naam": name, "foto": photo} for n, (name, photo) in ANIMATIONS.items()}
     names["effect:lijnen:5"] = {"naam": "dansende golf", "foto": None}
     return names
+
+
+def write_log(text):
+    """Een regel in het logboek; het bestand blijft klein en een fout hier mag nooit een show storen."""
+    try:
+        if LOG_FILE.is_file() and LOG_FILE.stat().st_size > 1_000_000:
+            LOG_FILE.replace(LOG_FILE.with_name("eigen_log_oud.txt"))
+        with LOG_FILE.open("a", encoding="utf-8") as file:
+            file.write(f"{dt.datetime.now():%d-%m %H:%M:%S.%f}"[:-4] + f" {text}\n")
+    except OSError:
+        pass
+
+
+def describe(command):
+    """Leesbare naam van een opdracht aan de laser."""
+    data = bytes.fromhex(command)
+    if command.startswith("C0C1C2C3"):
+        return f"stand {data[4]}"
+    if command.startswith("D0D1D2D3"):
+        return "figuren " + " ".join(f"{data[i] / 10:g}" for i in range(19, len(data) - 4, 16)) + " s"
+    return {"F0": "tekening", "B0": "aan" if command == ON else "uit", "A0": "scrolltekst"}.get(command[:2], command[:8]) + f" {len(data)} bytes"
 
 
 def read_json(path, default):
@@ -1729,6 +1761,8 @@ class Control:
         if kind == "klaar":
             self.done.set()
         else:
+            if text != self.status["tekst"]:
+                write_log(f"-- {text}")
             self.status = {"tekst": text, "soort": kind}
 
     # gegevens
@@ -2546,7 +2580,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor 0:00...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 22 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 23 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
