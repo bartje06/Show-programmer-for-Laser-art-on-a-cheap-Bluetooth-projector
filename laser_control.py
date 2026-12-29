@@ -902,6 +902,136 @@ def pattern_steps():
                                                   (200 * math.cos(turn / 12), 200 * math.sin(turn / 12))], k6=145)]
 
 
+def rainbow_steps():
+    """Echte regenbogen: zes bogen, om en om getekend zodat de laser weinig hoeft te springen."""
+    order = ("rood", "geel", "groen", "cyaan", "blauw", "paars")
+
+    def bow(size=300, y=-140, gap=30):
+        return [(COLORS[c], arc(0, y, size - gap * i, size - gap * i, *((180, 0) if i % 2 == 0 else (0, 180)), 12))
+                for i, c in enumerate(order)]
+
+    def cloud(x, y):
+        line = [*arc(x - 45, y, 32, 32, 200, 80, 4), *arc(x, y + 22, 42, 42, 150, 30, 5), *arc(x + 45, y, 32, 32, 100, -20, 4)]
+        return COLORS["wit"], [*line, line[0]]
+
+    def step(name, strokes, **channels):
+        return {"soort": "tekening", "naam": name, "kanalen": {k[1:]: v for k, v in channels.items()}, "seconden": 4,
+                "punten": drawing_points(strokes)}
+    clouds = [*bow(270, -90, 24), cloud(-200, -130), cloud(200, -130)]
+    under = [(c, [(x, y - 150) for x, y in s]) for c, s in points_to_strokes(text_points("RAINBOW", "wit", 110, thin=True))]
+    ready = [step("regenboog", bow()), step("groeiende regenboog", bow(), k5=30),
+             step("kloppende regenboog", bow(), k5=110), step("golvende regenboog", bow(), k11=120),
+             step("regenboog met wolken", clouds), step("groeiende regenboog met wolken", clouds, k5=30),
+             step("regenboog met tekst", [*bow(270, -70, 26), *under])]
+    ring = [s for s in feast_steps() if s["naam"] == "regenboogring"]
+    return ready + ring + [s for s in pattern_steps() if s["naam"] == "regenboogtunnel"]
+
+
+def preset_steps():
+    """Naam -> reeks beelden die samen een klein verhaaltje vormen."""
+    def move(shapes, zoom=3.0, dx=0, dy=0):
+        return [(c, [(x * zoom + dx, y * zoom + dy) for x, y in line]) for c, line in shapes]
+
+    def step(name, seconds, shapes, **channels):
+        return {"soort": "tekening", "naam": name, "kanalen": {k[1:]: v for k, v in channels.items()},
+                "seconden": seconds, "punten": drawing_points([(COLORS[c], line) for c, line in shapes])}
+
+    def story(name, *parts):
+        return [step(f"{name} {i}", seconds, shapes, **(more[0] if more else {}))
+                for i, (seconds, shapes, *more) in enumerate(parts, 1)]
+    feast = {s["naam"]: s for s in feast_steps()}
+
+    def mix(*names):
+        return [{**feast[n], "seconden": 4} for n in names]
+    order = ("rood", "geel", "groen", "cyaan", "blauw", "paars")
+    bow = [(c, arc(0, -140, 300 - 30 * i, 300 - 30 * i, *((180, 0) if i % 2 == 0 else (0, 180)), 12))
+           for i, c in enumerate(order)]
+    # onweer
+    cloud = [("wit", [*arc(-110, 90, 80, 75, 235, 80, 6), *arc(0, 140, 105, 100, 150, 30, 7),
+                      *arc(110, 90, 80, 75, 100, -55, 6), (-156, 29)])]
+    bolt = [("geel", [(20, 20), (-50, -120), (15, -120), (-40, -280), (90, -80), (25, -80), (70, 20)])]
+    rain = [("blauw", [(x, -20 - 50 * (i % 2)), (x - 35, -120 - 50 * (i % 2))]) for i, x in enumerate(range(-120, 161, 70))]
+    # zonsopkomst
+    ground = [("groen", [(-300, -120), (300, -120)])]
+
+    def sunrise(height, beams):
+        low = math.degrees(math.asin(max(-1, min(1, (-120 - height) / 110))))
+        body = [("geel", arc(0, height, 110, 110, low, 180 - low, 20))]
+        spokes = [("rood", [(150 * math.cos(a), height + 150 * math.sin(a)), (220 * math.cos(a), height + 220 * math.sin(a))])
+                  for a in (math.radians(d) for d in range(0, 181, 30))]
+        return [*ground, *body, *(spokes if beams else [])]
+    # vuurpijl
+    rocket = [("rood", [(-28, -50), (-28, 30), (0, 80), (28, 30), (28, -50), (-28, -50)]),
+              ("geel", [(-14, -50), (0, -110), (14, -50)])]
+    colors = ("rood", "geel", "groen", "cyaan", "paars")
+    # klok
+    dial = [("cyaan", arc(0, 0, 290, 290, 90, 450, 32)),
+            *[("wit", [(270 * math.cos(a), 270 * math.sin(a)), (235 * math.cos(a), 235 * math.sin(a))])
+              for a in (0, math.pi / 2, math.pi, math.pi * 1.5)]]
+
+    def clock(minutes):
+        a, b = math.radians(90 + 6 * minutes), math.radians(90 + minutes / 2)
+        return [*dial, ("geel", [(0, 0), (215 * math.cos(a), 215 * math.sin(a))]),
+                ("rood", [(0, 0), (135 * math.cos(b), 135 * math.sin(b))])]
+    # glazen
+    left = [(c, line) for c, line in ICONS["proost"][:4]]
+    right = [(c, line) for c, line in ICONS["proost"][4:8]]
+    # bloem
+    stem = [("groen", [(0, -300), (0, -60)])]
+    leaves = [("groen", [(0, -200), (-70, -140), (-90, -180), (0, -200)]), ("groen", [(0, -160), (70, -100), (90, -140), (0, -160)])]
+    bloom = [("paars", [((95 + 45 * math.cos(6 * a)) * math.cos(a), 80 + (95 + 45 * math.cos(6 * a)) * math.sin(a))
+                        for a in (2 * math.pi * i / 48 for i in range(49))]), ("geel", arc(0, 80, 32, 32, 0, 360, 12))]
+    # ballonnen, taart, cadeau, sterren
+    def balloon(x, y, color):
+        return [(color, arc(x, y, 60, 75, -90, 270, 18)), ("wit", [(x, y - 75), (x + 15, y - 120), (x - 10, y - 165)])]
+    trio = ((-180, 0, "rood"), (0, 60, "geel"), (180, -20, "blauw"))
+    cake, gift = ICONS["taart"], ICONS["cadeau"]
+    box_only = [("rood", [(-75, -85), (75, -85), (75, 10), (-75, 10), (-75, -85)]), ("geel", [(0, -85), (0, 10)])]
+    lid = [("rood", [(-85, 45), (75, 75), (69, 100), (-90, 70), (-85, 45)])]
+    places = ((0, 40, 90), (-210, 170, 60), (210, 150, 65), (-190, -150, 60), (180, -170, 70), (0, -220, 50), (20, 240, 50))
+    stars = [("geel" if i % 2 == 0 else "wit", star(x, y, size, size * 0.42)) for i, (x, y, size) in enumerate(places)]
+    old = text_points("2026", "blauw", 300, thin=True)
+    crossed = step("2026 doorgestreept", 1.5, [("rood", [(-320, -110), (320, 110)]), ("rood", [(-320, 110), (320, -110)])])
+    crossed["punten"] = fit_points([*old, *crossed["punten"]])
+    fireworks = [s for s in countdown_steps() if s["soort"] == "figuren" and s["naam"].startswith("Fireworks")]
+    pick = [s for word in ("gold shell", "green shell", "blue shell", "comet", "volley_cool")
+            for s in fireworks if s["naam"].endswith(word)]
+    return {
+        "Aftellen 10 tot 1": digits(),
+        "3, 2, 1, GO!": [text_step("3", 1, "rood"), text_step("2", 1, "geel"), text_step("1", 1, "groen"),
+                         text_step("GO!", 3, "wit", motion="zoomen")],
+        "Regenboog kleur voor kleur": story("regenboog kleur", *[(1.2, bow[:n]) for n in range(1, 6)], (4, bow)),
+        "Onweer wordt regenboog": story("onweer", (1.2, cloud), (1.2, cloud + rain), (1.2, cloud + bolt), (1.2, cloud + rain),
+                                        (1.2, cloud + bolt), (1.2, bow[:2]), (1.2, bow[:4]), (4, bow)),
+        "Zonsopkomst": story("zonsopkomst", (1.2, ground), (1.2, sunrise(-170, False)), (1.2, sunrise(-90, False)),
+                             (1.2, sunrise(0, False)), (4, sunrise(60, True))),
+        "Vuurpijl": story("vuurpijl", (0.8, move(rocket, 1.3, 0, -190)), (0.8, move(rocket, 1.2, 0, -60)),
+                          (0.8, move(rocket, 1.1, 0, 90)), (0.8, rays(0, 180, 10, 50, colors, 10)),
+                          (0.8, rays(0, 100, 50, 130, colors, 15)), (3, rays(0, 0, 110, 300, colors, 20), {"k5": 30})),
+        "Klok naar twaalf": [*story("klok", *[(1, clock(n)) for n in (5, 4, 3, 2, 1)], (1.5, clock(0))),
+                             text_step("2027", 4, "geel", motion="munt")],
+        "2026 wordt 2027": [text_step("2026", 2, "blauw"), crossed, text_step("2027", 5, "groen", motion="munt")],
+        "Proosten": story("proosten", (1, move(left, 2.2, -110) + move(right, 2.2, 110)),
+                          (1, move(left, 2.4, -50) + move(right, 2.4, 50)), (3, move(ICONS["proost"], 3), {"k5": 110})),
+        "Hart gaat kloppen": story("hart", *[(0.8, [("rood", heart_shape(0, 10, n))]) for n in (60, 130, 200)],
+                                   (4, [("rood", heart_shape(0, 15, 280)), ("paars", heart_shape(0, 15, 190))], {"k5": 110})),
+        "Bloem groeit": story("bloem", (1, stem), (1, stem + leaves), (1, stem + leaves + [("paars", arc(0, -10, 45, 50, 0, 360, 14))]),
+                              (4, stem + leaves + bloom, {"k11": 60})),
+        "Ballonnen stijgen op": story("ballonnen", *[(1.5, [s for x, y, c in trio for s in balloon(x, y + up, c)])
+                                                     for up in (-130, -60, 10, 80, 150)]),
+        "Kaarsjes uitblazen": story("kaarsjes", (2, move(cake)), (0.8, move(cake[:-1])), (0.8, move(cake[:-2])), (2, move(cake[:-3]))),
+        "Cadeau gaat open": story("cadeau", (1.5, move(gift)), (1, move(box_only + lid)),
+                                  (3.5, move(box_only) + [("geel", star(0, 180, 110, 45)), *rays(0, 180, 130, 158, ("wit", "cyaan"), 8)])),
+        "Smiley knipoogt": story("smiley", *[(s, move(ICONS[n])) for s, n in (
+            (1.5, "smiley"), (1.2, "knipoog"), (1.5, "smiley"), (1.2, "knipoog"), (3, "lachen"))]),
+        "Sterren verschijnen": story("sterren", *[(1.3, stars[:n]) for n in (1, 3, 5)], (4, stars, {"k5": 110})),
+        "Vuurwerkshow": [{**s, "seconden": 4} for s in pick],
+        "Feestmix rustig": mix("zwevende spiraal", "draaiend hart", "kantelende spiraal", "tuimelbloem", "bogen"),
+        "Feestmix snel": mix("wilde draaikolk", "ventilator", "ninjaster", "propeller", "zaagblad"),
+        "Wervelwinden": mix("dust devil", "paarse wervelwind", "gekleurde wervelwind", "draaikolk"),
+    }
+
+
 def make_pages():
     """Paginanaam -> stappen."""
     icon_page = {name: icon_step(name, shapes) for name, shapes in ICONS.items()}
@@ -924,7 +1054,8 @@ def make_pages():
     slow = {"dust_devil", "serpent", "liquid_sky", "stampede", "flock", "night_hunt"}
     return {"Laseranimaties": [effect_step("animaties", n) for n in range(1, EFFECTS_PER_FAMILY + 1)],
             "Laserlijnen": [effect_step("lijnen", n) for n in range(1, EFFECTS_PER_FAMILY + 1)],
-            "Feest": feast_steps(), "Disco boven": disco_moving() + disco_steps(), "Patronen": pattern_steps(),
+            "Feest": feast_steps(), "Regenboog": rainbow_steps(),
+            "Disco boven": disco_moving() + disco_steps(), "Patronen": pattern_steps(),
             "Meer patronen": library_steps(), "Icoontjes": list(icon_page.values()) + more_icons,
             "Vormen": [icon_step(name, shapes) for name, shapes in SHAPES.items()],
             "Teksten": party, "Oud en nieuw": new_year, "Aftelshow Engels": countdown_steps(),
@@ -1759,6 +1890,7 @@ class Control:
         self.live = {"kleur": "eigen", "grootte": 100, "beweging": "eigen", "x": 0, "y": 0, "snelheid": 70,
                      "muziek": False, "versie": 0}
         self.via_computer = False
+        self.presets = [{"naam": name, "stappen": steps} for name, steps in preset_steps().items()]
         self.beat = {"bpm": 120.0, "nul": time.monotonic(), "tellen": 8, "willekeurig": True}
         self.running = None          # {"nul", "basis"} van de lopende show, voor de streep op de tijdlijn
         saved = read_json(EXIT_FILE, {}).get("manier")
@@ -1791,7 +1923,7 @@ class Control:
                 "namen": {**default_names(), **read_json(NAMES, {})}, "reeksen": list(choreo.SEQUENCES),
                 "strobes": sorted(STROBES), "overgang": exit_way["manier"],
                 "taal": "nl" if read_json(LANGUAGE_FILE, {}).get("taal") == "nl" else "en", "sjablonen": list(SHOWS),
-                "bewegingen": list(MOTIONS), "kleuren": list(COLORS), "tellen": digits(),
+                "bewegingen": list(MOTIONS), "kleuren": list(COLORS), "extra": self.presets,
                 "iconen": self.pages["Icoontjes"],
                 "vormen": [icon_step(n, s) for n, s in SHAPES.items()], "live": self.live,
                 "fotos": sorted(int(p.stem.split("_")[1]) for p in (EXTRA / "native").glob("animation_*.webp"))}
@@ -2592,7 +2724,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen en precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Klaarzetten voor 0:00...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 26 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 27 (29 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -3258,6 +3390,92 @@ Met deze verschuiving valt alle tekst buiten het nummer.|With this shift, all te
 Manier:|Method:
 Blijft de laser hangen als er na iets bewegends tekst moet komen? Doe dan deze test van een minuut. Je ziet steeds iets bewegen en daarna een letter. Manier 1 toont A en B, manier 2 toont C en D, manier 3 toont E en F. Kies de laagste manier waarvan je beide letters goed zag; die is het snelst.|Does the laser get stuck when text should follow something that moves? Run this one-minute test. Each time you see something move, then a letter. Method 1 shows A and B, method 2 shows C and D, method 3 shows E and F. Choose the lowest method that showed both letters correctly; it is the fastest.
 Test klaar. Kies bij Instellen welke manier werkte.|Test done. In Settings, choose the method that worked.
+Regenboog|Rainbow
+Een boog die groeit, klopt of golft. Bij je show staat onder Extra ook een reeks waarin de kleuren er een voor een bij komen.|A rainbow that grows, pulses or ripples. In your show, the Extra tab also has a sequence where the colours appear one by one.
+groeiende regenboog|growing rainbow
+kloppende regenboog|pulsing rainbow
+golvende regenboog|rippling rainbow
+regenboog met wolken|rainbow with clouds
+groeiende regenboog met wolken|growing rainbow with clouds
+regenboog met tekst|rainbow with text
+Kant-en-klare reeksjes: een klik zet alle beelden achter elkaar in je show.|Ready-made sequences: one click puts all the images in your show one after another.
+Regenboog kleur voor kleur|Rainbow colour by colour
+Onweer wordt regenboog|Storm to rainbow
+Zonsopkomst|Sunrise
+Vuurpijl|Rocket
+Klok naar twaalf|Clock to midnight
+2026 wordt 2027|2026 becomes 2027
+Proosten|Cheers
+Hart gaat kloppen|Heart starts beating
+Bloem groeit|Flower grows
+Ballonnen stijgen op|Balloons rising
+Kaarsjes uitblazen|Blowing out candles
+Cadeau gaat open|Gift opens
+Smiley knipoogt|Smiley winks
+Sterren verschijnen|Stars appear
+Vuurwerkshow|Fireworks show
+Feestmix rustig|Party mix, calm
+Feestmix snel|Party mix, fast
+Wervelwinden|Whirlwinds
+2026 doorgestreept|2026 crossed out
+regenboog kleur 1|rainbow colour 1
+regenboog kleur 2|rainbow colour 2
+regenboog kleur 3|rainbow colour 3
+regenboog kleur 4|rainbow colour 4
+regenboog kleur 5|rainbow colour 5
+regenboog kleur 6|rainbow colour 6
+onweer 1|storm 1
+onweer 2|storm 2
+onweer 3|storm 3
+onweer 4|storm 4
+onweer 5|storm 5
+onweer 6|storm 6
+onweer 7|storm 7
+onweer 8|storm 8
+zonsopkomst 1|sunrise 1
+zonsopkomst 2|sunrise 2
+zonsopkomst 3|sunrise 3
+zonsopkomst 4|sunrise 4
+zonsopkomst 5|sunrise 5
+vuurpijl 1|rocket 1
+vuurpijl 2|rocket 2
+vuurpijl 3|rocket 3
+vuurpijl 4|rocket 4
+vuurpijl 5|rocket 5
+vuurpijl 6|rocket 6
+klok 1|clock 1
+klok 2|clock 2
+klok 3|clock 3
+klok 4|clock 4
+klok 5|clock 5
+klok 6|clock 6
+proosten 1|cheers 1
+proosten 2|cheers 2
+proosten 3|cheers 3
+hart 1|heart 1
+hart 2|heart 2
+hart 3|heart 3
+hart 4|heart 4
+bloem 1|flower 1
+bloem 2|flower 2
+bloem 3|flower 3
+bloem 4|flower 4
+ballonnen 1|balloons 1
+ballonnen 2|balloons 2
+ballonnen 3|balloons 3
+ballonnen 4|balloons 4
+ballonnen 5|balloons 5
+kaarsjes 1|candles 1
+kaarsjes 2|candles 2
+kaarsjes 3|candles 3
+kaarsjes 4|candles 4
+cadeau 1|gift 1
+cadeau 2|gift 2
+cadeau 3|gift 3
+sterren 1|stars 1
+sterren 2|stars 2
+sterren 3|stars 3
+sterren 4|stars 4
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -3381,7 +3599,7 @@ $("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscree
 function kleurknoppen(el,namen,start,cb){el.replaceChildren(...namen.map(n=>{const b=document.createElement("button");b.title=n;b.setAttribute("aria-label",n);if(KLEUR[n])b.style.background=KLEUR[n];else{b.className="woord";b.textContent=n}b.dataset.k=n;b.onclick=()=>{el.waarde=n;el.toon();cb&&cb(n)};return b}));el.waarde=start;el.toon=()=>[...el.children].forEach(b=>b.classList.toggle("aan",b.dataset.k==el.waarde));el.toon()}
 
 /* ---- live ---- */
-const UITLEG={"Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
+const UITLEG={"Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Regenboog":"Een boog die groeit, klopt of golft. Bij je show staat onder Extra ook een reeks waarin de kleuren er een voor een bij komen.","Extra":"Kant-en-klare reeksjes: een klik zet alle beelden achter elkaar in je show.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
 window.paginaNu=()=>pagina;const paginas=()=>[...Object.keys(D.paginas),"Mijn raster"], inhoud=n=>n=="Mijn raster"?D.raster:D.paginas[n];
 function vulLive(){$("paginas").replaceChildren(...paginas().map(n=>{const b=document.createElement("button");b.textContent=n;b.classList.toggle("aan",n==pagina);b.onclick=()=>{pagina=n;actief=-1;vulLive();b.blur()};return b}));
   $("paginauitleg").textContent=UITLEG[pagina]||"Klik een beeld aan, druk op de toets in het vakje of loop erdoor met de pijltjes.";$("viavak").hidden=pagina!="Snelle reeksen";
@@ -3538,13 +3756,15 @@ function zetVanaf(l,t){const n=new Set;for(const s of l){const b={...kopie(s),t:
 function voegToe(l,waar){
   if(bewerk&&S.b.includes(bewerk)){const o=bewerk,som=l.reduce((n,s)=>n+s.seconden,0);wijzig(()=>{let t=o.t;const nieuw=l.map((s,i)=>{const n=kopie(s);n.t=rond(t);n.seconden=rond(o.seconden*s.seconden/som);t+=n.seconden;if(o.karaoke)n.karaoke=true;if(!i&&o.middernacht)n.middernacht=true;return n});S.b.splice(S.b.indexOf(o),1,...nieuw);gekozen=new Set(nieuw)});meld("Opgeslagen op dezelfde plek in je show.");ga("show");return}
   const loopt=lopend(),t=waar??loopt??streep;wijzig(()=>{const e=zetVanaf(l,t);if(loopt==null)streep=e});if(tab!="show")meld(`${l.length==1?"In je show gezet":l.length+" beelden in je show gezet"} op ${klokTekst(t)}.`);else if(loopt==null)zorgZichtbaar(streep)}
+setInterval(()=>{if(biebpagina!="Extra"||tab!="show"||document.hidden)return;const nu=Math.floor(Date.now()/900);document.querySelectorAll("#biebraster canvas").forEach(c=>{if(c.reeks&&c.clientWidth){c.stap=c.reeks[nu%c.reeks.length];schets(c)}})},900);
 let biebpagina="Feest";function vulBieb(){const n=[...paginas(),"Extra"];$("biebpaginas").replaceChildren(...n.map(x=>{const b=document.createElement("button");b.textContent=x;b.classList.toggle("aan",x==biebpagina);b.onclick=()=>{biebpagina=x;vulBieb();b.blur()};return b}));
   const l=biebpagina=="Extra"?[]:inhoud(biebpagina);$("biebraster").replaceChildren(...l.map(s=>{const b=vak(s,()=>{if(!pas)voegToe([s]);b.blur()});b.onpointerdown=e=>e.button||sleepUit(e,s);b.oncontextmenu=e=>{e.preventDefault();menuVoor(e,s,l.indexOf(s),biebpagina)};return b}));
-  if(biebpagina=="Extra"){const b=document.createElement("button");b.className="vak";b.innerHTML="<span style='height:auto;font-size:15px;margin:auto'>Aftellen 10 tot 1</span>";b.onclick=()=>voegToe(D.tellen);$("biebraster").append(b)}hertekenStraks()}
+  if(biebpagina=="Extra")for(const x of D.extra){const b=vak(x.stappen[0],()=>{if(!pas)voegToe(x.stappen);b.blur()}),som=x.stappen.reduce((n,s)=>n+s.seconden,0);b.querySelector("span").textContent=x.naam;b.title=`${tr(x.naam)} (${x.stappen.length}x, ${rond(som)} s)`;b.querySelector("canvas").reeks=x.stappen;b.onpointerdown=e=>e.button||sleepUit(e,x.stappen[0],x.stappen);$("biebraster").append(b)}
+  hertekenStraks()}
 /* Slepen uit de bibliotheek naar de tijdlijn */
-let pas=false;function sleepUit(e,s){const x=e.clientX,y=e.clientY;let g=null;const op=q=>{const r=vakel.getBoundingClientRect();return q.clientX>=r.left&&q.clientX<=r.right&&q.clientY>=r.top-10&&q.clientY<=r.bottom},plek=q=>klem(vastOp((q.clientX-vakel.getBoundingClientRect().left+vakel.scrollLeft)/zoom),0,3600);
-  const beweeg=q=>{if(!g){if(Math.hypot(q.clientX-x,q.clientY-y)<6)return;g=plaat(s);g.className="geest";document.body.append(g);schets(g);document.body.style.userSelect="none"}g.style.left=q.clientX-30+"px";g.style.top=q.clientY-30+"px";sleep=op(q)?{soort:"nieuw",t:plek(q),sec:s.seconden||5}:null;tekenLijn();q.preventDefault()};
-  const klaar=q=>{removeEventListener("pointermove",beweeg);removeEventListener("pointerup",klaar);removeEventListener("pointercancel",klaar);document.body.style.userSelect="";sleep=null;if(g){g.remove();pas=true;setTimeout(()=>pas=false,60);if(q.type=="pointerup"&&op(q)){bewerk=null;const t=plek(q),oud=streep;voegToe([s],t);streep=oud}tekenLijn()}};
+let pas=false;function sleepUit(e,s,l=[s]){const x=e.clientX,y=e.clientY;let g=null;const op=q=>{const r=vakel.getBoundingClientRect();return q.clientX>=r.left&&q.clientX<=r.right&&q.clientY>=r.top-10&&q.clientY<=r.bottom},plek=q=>klem(vastOp((q.clientX-vakel.getBoundingClientRect().left+vakel.scrollLeft)/zoom),0,3600);
+  const beweeg=q=>{if(!g){if(Math.hypot(q.clientX-x,q.clientY-y)<6)return;g=plaat(s);g.className="geest";document.body.append(g);schets(g);document.body.style.userSelect="none"}g.style.left=q.clientX-30+"px";g.style.top=q.clientY-30+"px";sleep=op(q)?{soort:"nieuw",t:plek(q),sec:l.reduce((n,x)=>n+(x.seconden||5),0)}:null;tekenLijn();q.preventDefault()};
+  const klaar=q=>{removeEventListener("pointermove",beweeg);removeEventListener("pointerup",klaar);removeEventListener("pointercancel",klaar);document.body.style.userSelect="";sleep=null;if(g){g.remove();pas=true;setTimeout(()=>pas=false,60);if(q.type=="pointerup"&&op(q)){bewerk=null;const t=plek(q),oud=streep;voegToe(l,t);streep=oud}tekenLijn()}};
   addEventListener("pointermove",beweeg);addEventListener("pointerup",klaar);addEventListener("pointercancel",klaar)}
 function toonBlok(){const n=gekozen.size,s=n==1?eerste():null;$("bloknaam").textContent=s?naamVan(s):n?`${n} blokken gekozen`:"Geen blok gekozen";$("bloksec").disabled=!s;$("bloksec").value=s?+s.seconden.toFixed(2):"";$("blokbegin").disabled=!s;$("blokbegin").value=s?+s.t.toFixed(2):"";for(const b of $("blokknoppen").children)b.disabled=!(s||(n&&["blokkopie","blokweg"].includes(b.id)));$("bloknul").classList.toggle("aan",!!s?.middernacht);toonStijl();hertekenStraks()}
 /* Kleur, tekst en beweging van de gekozen blokken */
