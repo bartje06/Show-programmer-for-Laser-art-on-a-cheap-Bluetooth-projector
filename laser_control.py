@@ -1302,7 +1302,7 @@ def preset_steps():
         "Feestmix rustig": mix("zwevende spiraal", "draaiend hart", "kantelende spiraal", "tuimelbloem", "bogen"),
         "Feestmix snel": mix("vierkante draaikolk", "ventilator", "ninjaster", "propeller", "zaagblad"),
         "Emoji-parade": [{**emoji[n], "seconden": 1.8} for n in (
-            "blij", "huilen van het lachen", "verliefd", "cool", "feestneus", "duim omhoog", "bier", "hart")],
+            "blij", "huilen van het lachen", "verliefd", "cool", "feestneus", "duim omhoog", "bier", "hart") if n in emoji],
         "Wervelwinden": mix("dust devil", "paarse wervelwind", "vierkante draaikolk", "tornado op reis"),
     }
 
@@ -1537,7 +1537,10 @@ class Laser(threading.Thread):
         self.clean = False         # staat de laser klaar met een leeg beeld?
         self.rssi = None           # signaalsterkte in dBm, gemeten vlak voor het verbinden
         self.pace = []             # hoeveel trager dan normaal de laatste opdrachten gingen
+        self.owed = False          # uitzetten lukte niet: opnieuw proberen zodra de laser er weer is
+        self.owed_next = self.owed_until = 0
         self.musical = False       # draait de live muziekstand?
+        self.around = None         # hoeveel bluetooth-apparaten er bij het zoeken langskwamen
         self.nearby = None         # lasers die langskwamen bij de laatste poging tot verbinden
         self.missed = 0            # vragen waarop de laser niet antwoordde
         self.pinged = 0
@@ -1579,10 +1582,17 @@ class Laser(threading.Thread):
     def on_lost(self):
         self.lost = True
 
+    def not_found(self):
+        """Waarom er geen laser is: bluetooth zelf, of alleen de laser."""
+        if self.around == 0:
+            return "je computer ziet geen enkel bluetooth-apparaat. Zet bluetooth op de computer uit en weer aan."
+        return "geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?"
+
     async def search(self):
         """Zoekt lasers in de buurt. Een verbonden laser zendt niets uit; die zetten we er zelf bij."""
         self.report("Laser zoeken...", "bezig")
         seen = await BleakScanner.discover(timeout=6, return_adv=True)
+        self.around = len(seen)
         lasers = [{"naam": d.name or a.local_name, "adres": d.address, "sterkte": a.rssi} for d, a in seen.values()
                   if (d.name or a.local_name or "").startswith(DEVICE_NAME)]
         if self.client and not self.lost and all(s["adres"] != self.connected_to for s in lasers):
@@ -1606,7 +1616,7 @@ class Laser(threading.Thread):
                     raise                               # tijdens een show niet ook nog gaan zoeken
         lasers = self.nearby if target and self.nearby is not None else await self.search()
         if not lasers:
-            raise RuntimeError("geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?")
+            raise RuntimeError(self.not_found())
         if len(lasers) > 1:
             raise RuntimeError("meer lasers gevonden. Kies er een bij Instellen.")
         self.report("Verbinden...", "bezig")
@@ -1617,18 +1627,20 @@ class Laser(threading.Thread):
 
         Andere lasers die langskomen onthouden we meteen, dan hoeft er daarna niet nog eens gezocht te worden.
         """
-        seen, others = {}, {}
+        seen, others, around = {}, {}, set()
         self.nearby = None
 
         def match(device, advert):
             name = device.name or advert.local_name or ""
             if name.startswith(DEVICE_NAME):
                 others[device.address] = {"naam": name, "adres": device.address, "sterkte": advert.rssi}
+            around.add(device.address)
             if device.address.lower() != address.lower():
                 return False
             seen["rssi"] = advert.rssi
             return True
         device = await BleakScanner.find_device_by_filter(match, timeout=20 if self.in_show else 8)
+        self.around = len(around)
         if device is None:
             self.nearby = self.found = sorted(others.values(), key=lambda s: -s["sterkte"])
             raise BleakDeviceNotFoundError(address, f"Device with address {address} was not found.")
@@ -1718,7 +1730,7 @@ class Laser(threading.Thread):
         """De zoekknop. Een enkele laser verbinden we meteen."""
         lasers = await self.search()
         if not lasers:
-            raise RuntimeError("geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?")
+            raise RuntimeError(self.not_found())
         if not (self.client and not self.lost):
             if len(lasers) > 1:
                 self.report("Kies hieronder je laser.", "uit")
@@ -2099,21 +2111,43 @@ class Laser(threading.Thread):
             await self.client.send(OFF)
         self.report(f"Aan: {label}" if commands else "Verbonden", "aan" if self.is_on else "uit")
 
+    async def pay_off(self):
+        """De laser kan nog aan staan omdat Uit niet aankwam. Blijf het proberen tot hij er weer is."""
+        try:
+            await self.connect()
+            if not self.replaced():
+                await self.execute("Uit", None)
+                self.owed = False
+        except Exception as error:
+            await self.disconnect()
+            self.owed_next = time.monotonic() + 5
+            self.owed = time.monotonic() < self.owed_until
+            self.report(f"UIT IS NIET GELUKT, gebruik de knop op de laser. Fout: {self.not_found() if isinstance(error, BleakError) else error}", "fout")
+
     async def loop(self):
         while True:
             job = self.take()
             if job:
+                if job[0] not in ("verbinding", "zoeken", "bereik"):
+                    self.owed = False
                 try:
                     await self.execute(*job)
                 except Exception as error:
                     await self.disconnect()
                     self.is_on = False
                     prefix = "UIT IS NIET GELUKT, gebruik de knop op de laser. " if job[1] is None else ""
+                    write_log(f"   {type(error).__name__}: {error} ({self.around} bluetooth-apparaten gezien)")
                     reason = ("geen antwoord. Is de laser aan en staat bluetooth op je telefoon uit?"
-                              if isinstance(error, TimeoutError) else str(error) or type(error).__name__)
+                              if isinstance(error, TimeoutError) else "bluetooth staat uit op deze computer. Zet het aan bij de instellingen van Windows."
+                              if "NotAvailable" in type(error).__name__ else self.not_found()
+                              if isinstance(error, BleakDeviceNotFoundError) else str(error) or type(error).__name__)
                     self.report(f"{prefix}Fout: {reason}", "fout")
+                    if job[1] is None:
+                        self.owed, self.owed_next, self.owed_until = self.ever, time.monotonic() + 3, time.monotonic() + 900
                     if self.quit:
                         return
+            elif self.owed and not self.quit and time.monotonic() > self.owed_next:
+                await self.pay_off()
             elif self.quit:
                 await self.disconnect()
                 self.report("", "klaar")
@@ -2134,6 +2168,7 @@ class Laser(threading.Thread):
 SHOW_DIR = ROOT / "shows_eigen"
 NAMES = ROOT / "eigen_namen.json"
 LANGUAGE_FILE = ROOT / "eigen_taal.json"
+BUILD = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]      # zo herkennen we een oudere versie
 WINDOW_FILE = ROOT / "eigen_venster.json"      # welk programma nu draait, zodat een tweede start dat venster opent
 EXIT_FILE = ROOT / "eigen_overgang4.json"
 PHOTOS = ROOT / "eigen_fotos"
@@ -2436,6 +2471,8 @@ class Control:
         self.last_seen = time.monotonic()
         self.closing = None
         self.window = 0
+        self.windows = {}                       # open vensters: nummer -> laatst gezien
+        self.guard = threading.RLock()          # de show en de opdracht aan de laser horen bij elkaar
         self.token, self.free_port = None, lambda: None
         self.done = threading.Event()
         self.pages = make_pages()
@@ -2728,13 +2765,15 @@ class Control:
         if self.laser.client is None:
             self.laser.show("verbinding", [])
 
-    def launch(self, title, cues, ready, midnight, seek, end, repeat=0, party=0):
+    def launch(self, title, cues, ready, midnight, seek, end, repeat=0, party=0, place=None):
         kept = {id(c) for c in ready}
         dropped = [c.label for c in cues if id(c) not in kept and c.kind != show.BLACKOUT]
-        self.running = {"nul": midnight, "basis": seek - cues[0].at, "begin": midnight + ready[0].at, "seek": seek,
-                        "einde": midnight + end, "herhaal": repeat}
-        self.laser.show(title, lambda laser: laser.play(ready, midnight, title, party, repeat=repeat, end=end))
-        return {"show": self.running, "vervallen": dropped}
+        running = {"nul": midnight, "basis": seek - cues[0].at, "begin": midnight + ready[0].at, "seek": seek,
+                   "einde": midnight + end, "herhaal": repeat, **(place or {})}
+        with self.guard:
+            self.running = running
+            self.laser.show(title, lambda laser: laser.play(ready, midnight, title, party, repeat=repeat, end=end))
+        return {"show": running, "vervallen": dropped}
 
     def do_speel(self, data):
         check_steps(data["stappen"])
@@ -2769,11 +2808,9 @@ class Control:
             midnight = time.time() - ready[0].send_start + 5
         party = 15 if data.get("feest") and practice is None else 0
         cues = [c for c in cues if first is None or c.at >= first]
-        result = self.launch("Aftelshow", cues, ready, midnight, 0, steps_to_cues(steps, zero)[-1].at + steps[-1]["seconden"],
-                             party=party)
-        whole = steps_to_cues(steps, zero)[0].at
-        self.running.update(basis=-whole, seek=begin - whole, begin=midnight + begin)
-        return {**result, "show": self.running}
+        whole = steps_to_cues(steps, zero)
+        return self.launch("Aftelshow", cues, ready, midnight, 0, whole[-1].at + steps[-1]["seconden"], party=party,
+                           place={"basis": -whole[0].at, "seek": begin - whole[0].at, "begin": midnight + begin})
 
     def do_controle(self, data):
         """Welke beelden niet op tijd te versturen zijn, met hun plek op de tijdlijn en wat ze tekortkomen."""
@@ -2792,19 +2829,30 @@ class Control:
         return {"beelden": len(scenes), "overgeslagen": len(skipped)}
 
     def state(self):
+        with self.guard:
+            self.forget_finished()
+        return self.report_state()
+
+    def forget_finished(self):
         if self.running and self.laser.idle():
             self.running = None
+
+    def report_state(self):
         return {**self.status, "aan": self.laser.is_on, "verbonden": self.laser.client is not None and not self.laser.lost,
                 "laser": {"naam": self.laser.name, "adres": self.laser.connected_to, "gevonden": self.laser.found,
                           "ooit": self.laser.ever},
                 "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
-                "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical, "sluit": self.closing is not None}
+                "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical, "sluit": self.closing is not None,
+                "bouw": BUILD}
 
     # afsluiten
     def do_dicht(self, data):
         """Het venster ging dicht. Komt er binnen 4 seconden niets meer binnen, dan sluiten we af."""
-        if data.get("venster") != str(self.window):
-            return                           # alleen ververst: het nieuwe venster is er al
+        now = time.monotonic()
+        self.windows.pop(str(data.get("venster")), None)
+        self.windows = {k: seen for k, seen in list(self.windows.items()) if now - seen < 120}
+        if self.windows:
+            return                           # ververst, of er is nog een ander venster open
         self.closing = time.monotonic() + 4
         self.closed_at = time.monotonic()
 
@@ -2868,11 +2916,15 @@ def make_handler(control, token):
             if url.path == "/":
                 control.closing = None
                 control.window += 1
+                control.windows[str(control.window)] = time.monotonic()
                 return self.reply(PAGE.replace("@@VENSTER@@", str(control.window)).encode(), "text/html; charset=utf-8")
             if url.path == "/lucide":
                 path = ROOT / "lucide_iconen.json"
                 return self.reply(path.read_bytes() if path.is_file() else {}, cache=path.is_file())
             if url.path == "/stand":
+                number = parse_qs(url.query).get("v", [""])[0]
+                if number.isdigit():
+                    control.windows[number] = time.monotonic()
                 if control.closing is not None and time.monotonic() > control.closed_at + 1:
                     control.closing = None       # het venster was alleen ververst
                 return self.reply(control.state())
@@ -2975,6 +3027,13 @@ def running_window(port):
         state = json.loads(reply.read())
         link.close()
         if reply.status == 200 and not state.get("sluit"):
+            if state.get("bouw") != BUILD and not state.get("loopt"):
+                write_log("-- er draait nog een andere versie: die sluiten we eerst")
+                link = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                link.request("POST", "/stop", body="{}", headers={"X-Sleutel": other["sleutel"]})
+                link.getresponse().read()
+                link.close()
+                return None
             return f"http://127.0.0.1:{port}/?s={other['sleutel']}"
     except (OSError, ValueError, http.client.HTTPException):
         pass
@@ -3407,7 +3466,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
 <p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 39 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 40 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label><button id="speakermeet">Meten...</button></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -4523,6 +4582,11 @@ Meten...|Measure...
 Luister en tik mee...|Listen and tap along...
 Te weinig tikken gehoord. Probeer het nog een keer.|Not enough taps. Please try again.
 Je tikken liepen te ver uiteen. Probeer het nog een keer.|Your taps varied too much. Please try again.
+je computer ziet geen enkel bluetooth-apparaat. Zet bluetooth op de computer uit en weer aan.|your computer does not see any Bluetooth device. Switch Bluetooth on the computer off and on again.
+bluetooth staat uit op deze computer. Zet het aan bij de instellingen van Windows.|Bluetooth is off on this computer. Switch it on in the Windows settings.
+Uit|Off
+klok 10|clock 10
+Man met knots|Man with club
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -5109,7 +5173,7 @@ function stopBron(){if(bron){for(const b of bron)try{b.stop()}catch{}bron=null}}
 function herstartGeluid(){if(!bron)return;if(!audio){stopGeluid();return}const t=lopend();if(t==null){if(stand.show&&!losseShow&&!muziekStraks)startGeluid(stand.show.begin,stand.show.seek);return}startGeluid(Date.now()/1000+.08,t+.08)}
 $("luister").onclick=()=>{if(stand.loopt){meld("Er loopt al een show.",true);return}const e=Date.now()/1000+.25+Math.max(0,vertraging());startGeluid(e,streep);luisterStart=e-streep};
 const lopend=()=>{const n=Date.now()/1000;if(stand.show&&!losseShow){let t=n-stand.show.nul+stand.show.basis;if(stand.show.herhaal&&t>duur())t=stand.show.basis<0?t:(t-stand.show.seek)%stand.show.herhaal+stand.show.seek;return n>=stand.show.begin-.3?t:null}if(luisterStart!=null){const t=n-luisterStart;if(audio&&t<audio.duration)return Math.max(0,t);stopGeluid()}return null};
-async function speel(){if(!S.b.length){meld("Je show is nog leeg. Klik onderaan beelden aan.",true);return}stopGeluid();if(audio)maakCtx();const tot=audio?audio.duration:duur();let v=streep;if(v>Math.max(tot,duur())-.6)v=0;clearTimeout(bewaarklok);const a=await vraag("speel",{stappen:stappen(tot),vanaf:v,titel:"Show",herhalen:$("herhaalshow").checked,muziek:!!audio,aanloop:audio?Math.max(0,vertraging()):0});bewaar();start(a)}
+async function speel(){if(!S.b.length){meld("Je show is nog leeg. Klik onderaan beelden aan.",true);return}stopGeluid();if(audio)maakCtx();const tot=audio?audio.duration:duur();let v=streep;if(v>Math.max(tot,duur())-.6)v=0;clearTimeout(bewaarklok);const a=await vraag("speel",{stappen:stappen(tot),vanaf:v,titel:"Show",herhalen:$("herhaalshow").checked,muziek:!!audio,aanloop:audio?Math.max(0,vertraging()):0});bewaar(!!S.vuil);start(a)}
 let startNr=0;
 function start(a){startNr++;losseShow=false;stand.show=a.show;stand.loopt=true;if(tekort.size)meld(tekort.size==1?"1 beeld past niet in de tijd en wordt overgeslagen. Het staat rood op de tijdlijn.":`${tekort.size} beelden passen niet in de tijd en worden overgeslagen. Ze staan rood op de tijdlijn.`);if(audio){geplandVoor=a.show.nul;if(a.show.begin-Date.now()/1000>90)muziekStraks=true;else startGeluid(a.show.begin,a.show.seek)}}
 $("speel").onclick=speel;$("stop").onclick=()=>{const t=lopend();if(t!=null)streep=Math.max(0,t);stopGeluid();if(stand.loopt)vraag("uit");stand.show=null;tekenLijn()};
@@ -5118,7 +5182,7 @@ $("automatisch").onclick=async()=>{const tk=S.b.filter(b=>b.karaoke);if(tk.lengt
 function vulShows(){const s=$("openshow"),o=(t,v,d)=>{const e=document.createElement("option");e.textContent=t;e.value=v;if(d)e.disabled=true;return e};s.replaceChildren(o("Show openen...",""),o("Nieuwe lege show","\0"),...D.sjablonen.map(n=>o("Aftelshow: "+n,n)),...(D.shows.length?[o("Bewaard:","",true)]:[]),...D.shows.map(n=>o(n,n)));s.selectedIndex=0;toonNaam()}
 /* Openen, opslaan onder dezelfde naam en verwijderen */
 function toonNaam(){const o=$("openshow").options[0];if(o)o.textContent=S.naam?`${S.naam}${S.vuil?" (niet opgeslagen)":""}`:"Show openen...";$("opslaan").classList.toggle("aan",!!S.vuil)}
-async function openShow(n){if(S.b.length&&S.vuil&&!confirm("Je laatste wijzigingen zijn nog niet opgeslagen. Toch een andere show openen?"))return;const a=n=="\0"?{stappen:[],muziek:null}:await vraag("open",{naam:n});stopGeluid();wijzig(()=>{S.b=uitStappen(a.stappen);gekozen=new Set;streep=0});S.naam=D.shows.includes(n)?n:null;S.muziek=a.muziek;$("songtekst").value=a.muziek?.tekst||"";await haalMuziek();bewaar(false);$("zoompas").click()}
+async function openShow(n){if(S.b.length&&S.vuil&&!confirm("Je laatste wijzigingen zijn nog niet opgeslagen. Toch een andere show openen?"))return;const a=n=="\0"?{stappen:[],muziek:null}:await vraag("open",{naam:n});stopGeluid();wijzig(()=>{S.b=uitStappen(a.stappen);gekozen=new Set;streep=0});S.naam=D.shows.includes(n)?n:null;toonNaam();S.muziek=a.muziek;$("songtekst").value=a.muziek?.tekst||"";await haalMuziek();bewaar(false);$("zoompas").click()}
 async function slaOp(naam){if(!S.b.length){meld("De show is nog leeg.");return}
   let zelfde=naam&&naam==S.naam;if(!naam){naam=prompt("Naam van je show:",S.naam||"");if(!naam?.trim())return}
   const v=()=>vraag("bewaar_als",{naam,stappen:stappen(),muziek:S.muziek,vervang:zelfde});let a=await v();
@@ -5184,6 +5248,9 @@ function meetKlaar(){const m=meetStop();$("speakertik").textContent="Tik hier (s
   const mid=l[l.length>>1],af=l.map(x=>Math.abs(x-mid)).sort((a,b)=>a-b)[l.length>>1];if(af>.07){$("speakeruitslag").textContent="Je tikken liepen te ver uiteen. Probeer het nog een keer.";return}zetSpeaker(Math.max(0,mid));$("speakeruitslag").textContent=`Gemeten: ${Math.max(0,mid).toFixed(2)} seconden. Dit staat nu ingesteld.`}
 $("inlaser").onclick=async()=>{const a=await vraag("in_laser",{stappen:stappen()});if(confirm(`De laser krijgt een programma van ${a.beelden} beelden.${a.overgeslagen?` ${a.overgeslagen} beelden gaan niet mee (tekst, tekeningen of effecten).`:""}\nDit vervangt het programma dat nu in de laser staat. Doorgaan?`)){stopGeluid();vraag("in_laser",{stappen:stappen(),doen:true})}};
 let klaar=false;$("afsluiten").onclick=async()=>{klaar=true;stopLive();stopGeluid();await vraag("stop");document.body.innerHTML='<p style="padding:40px;font-size:20px">De laser gaat uit en het programma stopt. Controleer of de laser donker is. Je kunt dit venster sluiten.</p>'};
+/* Edge mag dit venster niet in slaap zetten terwijl een show uren klaarstaat, en per ongeluk sluiten vraagt eerst om bevestiging. */
+try{navigator.locks?.request("laserbediening",{mode:"shared"},()=>new Promise(()=>{}))}catch{}
+addEventListener("beforeunload",e=>{if(!klaar&&klaarVoor()>1){e.preventDefault();e.returnValue=""}});
 addEventListener("pagehide",()=>{if(!klaar)navigator.sendBeacon("/dicht?s="+encodeURIComponent(sleutel),JSON.stringify({venster:"@@VENSTER@@"}))});
 
 /* ---- live muziek: geluid van de computer of de microfoon stuurt de laser ---- */
@@ -5252,7 +5319,7 @@ addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.tar
   if(tab=="show"){if(e.key==" "){lopend()!=null?$("stop").click():speel();e.preventDefault()}if((e.key=="Delete"||e.key=="Backspace")&&gekozen.size){wisBlokken();e.preventDefault()}else if((e.key=="Delete"||e.key=="Backspace")&&strook){strookWeg(strook);e.preventDefault()}if(e.key=="ArrowLeft"||e.key=="ArrowRight"){zetStreep(streep+(e.key=="ArrowLeft"?-1:1)*(e.shiftKey?5:1));zorgZichtbaar(streep);e.preventDefault()}}});
 
 /* ---- stand volgen ---- */
-let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const bij=startNr,r=await fetch("/stand",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;if(bij!=startNr){setTimeout(volg,50);return} /* dit antwoord is van voor de start */const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
+let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const bij=startNr,r=await fetch("/stand?v=@@VENSTER@@",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;if(bij!=startNr){setTimeout(volg,50);return} /* dit antwoord is van voor de start */const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
     if(n.formaat&&Date.now()>formaatVast)toonFormaat(n.formaat);
     const w=n.show&&n.show.begin-Date.now()/1000;$("klaartekst").textContent=w>10?`Begint over ${w>3600?Math.floor(w/3600)+" uur en ":""}${Math.floor(w%3600/60)} min ${Math.floor(w%60)} sec.`:""}
   catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}setTimeout(volg,300)}
