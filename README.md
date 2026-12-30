@@ -21,7 +21,7 @@
 
 You bought a cheap RGB party laser, and it only works with a phone app. **Laser Control** replaces that app with a real show editor on your PC. Put text, emoji, drawings and moving figures on a timeline, line them up with your music, and press space.
 
-It runs on your own computer and talks straight to the laser over Bluetooth. No account, no cloud.
+It runs on your own computer and talks straight to the laser over Bluetooth. No account, no cloud. The phone link is off until you switch it on, and only works inside your own network.
 
 <p align="center">
   <img src="docs/countdown.gif" alt="Simulation of the countdown: a clock, the numbers 10 to 1, a burst and 2027" width="640"><br>
@@ -55,11 +55,20 @@ Trigger figures from your keyboard. Change color, size, motion and speed while t
 ### 🔊 Follow any music
 Press **Start Live Mode** and the laser reacts to whatever your computer plays, or to the microphone. Bass pulses on the beat, mids set the rotation speed and treble picks the color.
 
+### 🌙 Run the whole evening
+Queue your shows with party figures in between, and give the countdown a fixed time. Everything before it stops in time.
+
+### 📱 Use your phone
+Scan a QR code and control the evening from your phone. No app needed, only the same wifi. Guests get their own code to send short messages, which you approve first.
+
 ### ✏️ Draw and write
 Type text, draw freehand, open an SVG, or search more than 2,000 icons.
 
 ### 🎆 Count down to midnight
 Arm a show. It starts by itself and reaches zero exactly at 0:00.
+
+### 🎥 Preview as video
+Watch a simulation of your show without the laser, or save it as a video with music.
 
 ### 📦 Share a show
 Export a show with all its music as one `.lasershow` file, and drop it into the window on another computer.

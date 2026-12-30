@@ -14,12 +14,14 @@ import datetime as dt
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import math
 import os
 import random
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -1539,6 +1541,7 @@ class Laser(threading.Thread):
         self.pace = []             # hoeveel trager dan normaal de laatste opdrachten gingen
         self.owed = False          # uitzetten lukte niet: opnieuw proberen zodra de laser er weer is
         self.owed_next = self.owed_until = 0
+        self.filling = False       # draait het tussenprogramma?
         self.musical = False       # draait de live muziekstand?
         self.around = None         # hoeveel bluetooth-apparaten er bij het zoeken langskwamen
         self.nearby = None         # lasers die langskwamen bij de laatste poging tot verbinden
@@ -1979,6 +1982,56 @@ class Laser(threading.Thread):
             until = time.monotonic() + seconds
             if not await self.pause(until if end is None else min(until, end)):
                 return False
+        return True
+
+    async def between(self, messages, once=False):
+        """Tussen twee shows: rustige figuren, met daartussen de goedgekeurde berichten. messages is de gedeelde lijst."""
+        self.filling, name, turn = True, None, 0
+        try:
+            while not self.replaced():
+                try:
+                    waiting = next((m for m in messages if m["status"] == "goed"), None)
+                    if once and not waiting:
+                        await self.execute("Uit", None)
+                        return
+                    if waiting and (once or turn):
+                        turn = 0
+                        waiting["status"] = "nu"
+                        done = await self.show_message(waiting)
+                        waiting["status"] = "getoond" if done else "goed"
+                        if not done:
+                            return
+                        continue
+                    turn, (name, commands) = 1, party_look(name)
+                    if not await self.send_all(commands):
+                        return
+                    self.report(f"Tussendoor: {name}", "aan")
+                    until = time.monotonic() + (8 if waiting else 14)
+                    while time.monotonic() < until:
+                        if not await self.pause(min(until, time.monotonic() + 1)):
+                            return
+                        if any(m["status"] == "goed" for m in messages):
+                            until = min(until, time.monotonic() + 5)
+                except Exception as error:
+                    await self.disconnect()
+                    self.report(f"Verbinding hapert ({type(error).__name__}), opnieuw proberen...", "fout")
+                    for message in messages:
+                        if message["status"] == "nu":
+                            message["status"] = "goed"
+                    await asyncio.sleep(1.5)
+        finally:
+            self.filling = False
+
+    async def show_message(self, message):
+        """Toont een bericht en daarna van wie het is. False als er iets anders tussenkwam."""
+        for text, color in ((message["tekst"], message["kleur"]), (message["naam"] and "- " + message["naam"], "wit")):
+            for piece in split_text(text, lambda s: fits_card(s, 300)) if text else []:
+                seconds = max(3.5, reading_time(piece))
+                if not await self.send_all(cue_commands(step_cue(text_step(piece, seconds, color), 0, 1.2))):
+                    return False
+                self.report(f"Bericht: {piece}", "aan")
+                if not await self.pause(time.monotonic() + seconds):
+                    return False
         return True
 
     async def play(self, cues, midnight, title, party_seconds=0, repeat=0, end=0):
@@ -2476,6 +2529,9 @@ class Control:
         self.token, self.free_port = None, lambda: None
         self.done = threading.Event()
         self.pages = make_pages()
+        self.messages, self.orders, self.evening = [], [], {}
+        self.counter, self.window_seen, self.guests = 0, 0.0, {}
+        self.phone = Phone(self)
 
     def report(self, text, kind):
         if kind == "klaar":
@@ -2501,6 +2557,7 @@ class Control:
                 "strobes": sorted(STROBES), "overgang": exit_way["manier"],
                 "taal": "nl" if read_json(LANGUAGE_FILE, {}).get("taal") == "nl" else "en", "sjablonen": list(SHOWS),
                 "bewegingen": list(MOTIONS), "kleuren": list(COLORS), "extra": self.presets, "figuurnamen": FIGURE_NAMES,
+                "avond": read_json(EVENING_FILE, {}), "reeksbeeld": {n: [choreo.scenes(n)[0].group, choreo.scenes(n)[0].picture] for n in choreo.SEQUENCES},
                 "iconen": self.pages["Icoontjes"],
                 "vormen": [icon_step(n, s) for n, s in SHAPES.items()], "live": self.live,
                 "fotos": sorted(int(p.stem.split("_")[1]) for p in (EXTRA / "native").glob("animation_*.webp"))}
@@ -2755,6 +2812,129 @@ class Control:
         self.running = None
         self.laser.show("live muziek", lambda laser: laser.music(self.music))
 
+    # avondprogramma
+    def do_avond(self, data):
+        write_json(EVENING_FILE, {k: data[k] for k in ("lijst", "tussen", "herhaal", "berichten") if k in data})
+
+    def do_avond_stand(self, data):
+        self.evening = {k: data.get(k) for k in ("loopt", "tekst", "straks", "lijst", "nu", "volume")}
+
+    def do_show_info(self, _):
+        """Lengte en 0:00-punt van elke show, voor de afspeellijst."""
+        result = {}
+        for name in self.show_names():
+            try:
+                data = json.loads((SHOW_DIR / f"{name}.json").read_text(encoding="utf-8"))
+                steps = data["stappen"]
+                songs = (data.get("muziek") or {}).get("nummers") or []
+                zero = next((i for i, s in enumerate(steps) if s.get("middernacht")), None)
+                result[name] = {"duur": max(sum(s["seconden"] for s in steps), *[s["t"] + (s.get("duur") or 0) for s in songs], 0),
+                                "nul": None if zero is None else sum(s["seconden"] for s in steps[:zero])}
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        for name, build in SHOWS.items():
+            steps = build()
+            zero = next((i for i, s in enumerate(steps) if s.get("middernacht")), None)
+            result[name] = {"duur": sum(s["seconden"] for s in steps),
+                            "nul": None if zero is None else sum(s["seconden"] for s in steps[:zero])}
+        return {"shows": result}
+
+    def do_tussen(self, data):
+        self.running = None
+        once = bool(data.get("eenmalig"))
+        messages = self.messages if data.get("berichten", True) else []
+        self.laser.show("tussendoor", lambda laser: laser.between(messages, once))
+
+    # berichten van gasten
+    def add_message(self, text, name="", color=None, approved=False):
+        with self.guard:
+            self.counter += 1
+            message = {"id": self.counter, "tekst": text, "naam": name, "kleur": color if color in COLORS else random.choice(["geel", "groen", "cyaan", "paars"]),
+                       "status": "goed" if approved else "nieuw", "tijd": time.time()}
+            self.messages.append(message)
+            if len(self.messages) > 300:
+                self.messages[:] = self.messages[-200:]
+        return message
+
+    def do_bericht(self, data):
+        """Een bericht toevoegen, goedkeuren, weigeren of nog een keer tonen."""
+        if data.get("tekst"):
+            text = message_text(data["tekst"], 80)
+            if not text:
+                raise ValueError("Typ eerst een tekst.")
+            self.add_message(text, color=data.get("kleur"), approved=True)
+            return
+        message = next((m for m in self.messages if m["id"] == data.get("id")), None)
+        if message is None:
+            return
+        if data["actie"] == "weg":
+            with self.guard:
+                self.messages.remove(message)
+        elif message["status"] != "nu":
+            message["status"] = "goed"
+
+    def guest_message(self, data, sender):
+        if not self.phone.guests_open:
+            raise ValueError("dicht")
+        text, name, now = message_text(data.get("tekst", ""), 40), message_text(data.get("naam", ""), 15), time.monotonic()
+        if not text:
+            raise ValueError("leeg")
+        with self.guard:
+            if now - self.guests.get(sender, -99) < 10:
+                raise ValueError("wacht")
+            if sum(m["status"] == "nieuw" for m in self.messages) >= 40:
+                raise ValueError("vol")
+            self.guests[sender] = now
+        self.add_message(text, name)
+        return {"goed": True}
+
+    # telefoon
+    def do_telefoon(self, data):
+        if "adres" in data and data["adres"] in lan_addresses():
+            self.phone.address = data["adres"]
+        if "open" in data:
+            self.phone.guests_open = bool(data["open"])
+        if data.get("nieuw"):
+            self.phone.key, self.phone.guest_key = secrets.token_urlsafe(12), secrets.token_urlsafe(6)
+        if "aan" in data:
+            self.phone.start() if data["aan"] else self.phone.stop()
+        elif data:
+            self.phone.save()
+        return self.phone.info()
+
+    def phone_state(self):
+        return {**self.status, "aan": self.laser.is_on, "verbonden": self.laser.client is not None and not self.laser.lost,
+                "niveau": self.laser.signal()["niveau"], "avond": self.evening, "open": self.phone.guests_open,
+                "venster": time.monotonic() - self.window_seen < 5, "shows": self.show_names(),
+                "berichten": [m for m in self.messages if m["status"] in ("nieuw", "goed", "nu")][-40:]}
+
+    def phone_command(self, data):
+        """Laser uit gaat rechtstreeks. De rest doet het venster op de computer, want daar speelt de muziek."""
+        what = data["wat"]
+        if what == "uit":
+            self.running = None
+            self.laser.off()
+        elif what == "bericht":
+            self.do_bericht({k: data[k] for k in ("tekst", "kleur", "id", "actie") if k in data})
+            if data.get("tekst"):
+                self.order({"wat": "berichtnu"})
+        elif what == "open":
+            self.do_telefoon({"open": bool(data["aan"])})
+        elif what in ("start", "pauze", "volgende", "donker", "figuren"):
+            self.order({"wat": what})
+        elif what == "speel":
+            self.order({"wat": what, "i": int(data["i"])})
+        elif what == "volume":
+            self.order({"wat": what, "v": max(0, min(100, int(data["v"])))})
+        else:
+            raise ValueError("onbekend")
+
+    def order(self, order):
+        if time.monotonic() - self.window_seen > 5:
+            raise ValueError("venster")
+        with self.guard:
+            self.orders = [*self.orders[-20:], order]
+
     def do_meet_bereik(self, _):
         self.running = None
         self.laser.show("bereik", lambda laser: laser.measure_job())
@@ -2843,7 +3023,8 @@ class Control:
                           "ooit": self.laser.ever},
                 "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
                 "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical, "sluit": self.closing is not None,
-                "bouw": BUILD}
+                "bouw": BUILD, "tussen": self.laser.filling, "telefoon": self.phone.server is not None,
+                "berichten": self.messages[-60:]}
 
     # afsluiten
     def do_dicht(self, data):
@@ -2922,12 +3103,15 @@ def make_handler(control, token):
                 path = ROOT / "lucide_iconen.json"
                 return self.reply(path.read_bytes() if path.is_file() else {}, cache=path.is_file())
             if url.path == "/stand":
+                control.window_seen = time.monotonic()
                 number = parse_qs(url.query).get("v", [""])[0]
                 if number.isdigit():
                     control.windows[number] = time.monotonic()
                 if control.closing is not None and time.monotonic() > control.closed_at + 1:
                     control.closing = None       # het venster was alleen ververst
-                return self.reply(control.state())
+                with control.guard:
+                    orders, control.orders = control.orders, []
+                return self.reply({**control.state(), "opdrachten": orders})
             parts = [unquote(p) for p in url.path.strip("/").split("/")]
             if len(parts) == 2 and parts[0] in picture and picture[parts[0]][0].fullmatch(parts[1]):
                 path = picture[parts[0]][1](parts[1])
@@ -2971,6 +3155,248 @@ def make_handler(control, token):
             except Exception as error:                  # altijd antwoorden, anders lijkt het programma weg
                 return self.reply({"fout": f"Er ging iets mis ({type(error).__name__}: {error})."})
     return Handler
+
+
+# ---------------------------------------------------------------- QR-code
+
+def qr_code(text):
+    """QR-code als lijst regels met 0 en 1. Bytes, foutcorrectie M, versie 1 tot 10."""
+    data = text.encode()
+    spec = {1: (10, [16]), 2: (16, [28]), 3: (26, [44]), 4: (18, [32] * 2), 5: (24, [43] * 2), 6: (16, [27] * 4),
+            7: (18, [31] * 4), 8: (22, [38] * 2 + [39] * 2), 9: (22, [36] * 3 + [37] * 2), 10: (26, [43] * 4 + [44])}
+    version = next((v for v, (_, blocks) in spec.items() if len(data) + (3 if v > 9 else 2) <= sum(blocks)), None)
+    if version is None:
+        raise ValueError("te lang voor een QR-code")
+    extra, blocks = spec[version]
+    bits = "0100" + format(len(data), "016b" if version > 9 else "08b") + "".join(format(b, "08b") for b in data)
+    room = sum(blocks) * 8
+    bits += "0" * min(4, room - len(bits))
+    bits += "0" * (-len(bits) % 8)
+    words = [int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)]
+    words += [(0xEC, 0x11)[i % 2] for i in range(sum(blocks) - len(words))]
+    exp, log, x = [0] * 512, [0] * 256, 1
+    for i in range(255):
+        exp[i] = exp[i + 255] = x
+        log[x] = i
+        x = x << 1 ^ (0x11D if x & 128 else 0)
+    generator = [1]
+    for i in range(extra):
+        generator = [a ^ b for a, b in zip(generator + [0], [0] + [exp[log[g] + i] if g else 0 for g in generator])]
+    parts, checks, at = [], [], 0
+    for size in blocks:
+        part = words[at:at + size]
+        at += size
+        rest = part + [0] * extra
+        for i in range(size):
+            if rest[i]:
+                factor = log[rest[i]]
+                for j, g in enumerate(generator):
+                    rest[i + j] ^= exp[log[g] + factor] if g else 0
+        parts.append(part)
+        checks.append(rest[size:])
+    stream = [p[i] for i in range(max(blocks)) for p in parts if i < len(p)] + [c[i] for i in range(extra) for c in checks]
+    stream = "".join(format(b, "08b") for b in stream)
+    n = 17 + 4 * version
+    grid = [[None] * n for _ in range(n)]
+
+    def put(row, col, value):
+        if 0 <= row < n and 0 <= col < n:
+            grid[row][col] = value
+    for row, col in ((0, 0), (0, n - 7), (n - 7, 0)):
+        for r in range(-1, 8):
+            for c in range(-1, 8):
+                put(row + r, col + c, int(0 <= r < 7 and 0 <= c < 7 and (r in (0, 6) or c in (0, 6) or (2 <= r <= 4 and 2 <= c <= 4))))
+    places = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42],
+              9: [6, 26, 46], 10: [6, 28, 50]}[version]
+    for row in places:
+        for col in places:
+            if grid[row][col] is None:
+                for r in range(-2, 3):
+                    for c in range(-2, 3):
+                        grid[row + r][col + c] = int(max(abs(r), abs(c)) != 1)
+    for i in range(8, n - 8):
+        grid[6][i] = grid[i][6] = 1 - i % 2
+    grid[n - 8][8] = 1
+    if version >= 7:
+        rest = version << 12
+        for i in range(17, 11, -1):
+            if rest >> i & 1:
+                rest ^= 0x1F25 << (i - 12)
+        for i in range(18):
+            grid[i // 3][n - 11 + i % 3] = grid[n - 11 + i % 3][i // 3] = (version << 12 | rest) >> i & 1
+    spots = [(8, i) for i in (0, 1, 2, 3, 4, 5, 7, 8)] + [(i, 8) for i in (7, 5, 4, 3, 2, 1, 0)]
+    other = [(n - 1 - i, 8) for i in range(7)] + [(8, n - 8 + i) for i in range(8)]
+    for row, col in spots + other:
+        grid[row][col] = 0
+    free, up, col = [], True, n - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        for row in (range(n - 1, -1, -1) if up else range(n)):
+            free += [(row, c) for c in (col, col - 1) if grid[row][c] is None]
+        up, col = not up, col - 2
+    masks = [lambda r, c: (r + c) % 2, lambda r, c: r % 2, lambda r, c: c % 3, lambda r, c: (r + c) % 3,
+             lambda r, c: (r // 2 + c // 3) % 2, lambda r, c: r * c % 2 + r * c % 3, lambda r, c: (r * c % 2 + r * c % 3) % 2,
+             lambda r, c: ((r + c) % 2 + r * c % 3) % 2]
+    best = None
+    for number, mask in enumerate(masks):
+        trial = [list(row) for row in grid]
+        for i, (row, col) in enumerate(free):
+            trial[row][col] = (int(stream[i]) if i < len(stream) else 0) ^ (mask(row, col) == 0)
+        rest = number << 10                              # niveau M is 00
+        for i in range(14, 9, -1):
+            if rest >> i & 1:
+                rest ^= 0x537 << (i - 10)
+        code = (number << 10 | rest) ^ 0x5412
+        for i in range(15):
+            bit = code >> (14 - i) & 1
+            for row, col in (spots[i], other[i]):
+                trial[row][col] = bit
+        lines = ["".join(map(str, row)) for row in trial]
+        lines += ["".join(col) for col in zip(*lines)]
+        score = sum(len(m[0]) - 2 for line in lines for m in re.finditer(r"0{5,}|1{5,}", line))
+        score += 40 * sum(line.count("10111010000") + line.count("00001011101") for line in lines)
+        score += 3 * sum(trial[r][c] == trial[r][c + 1] == trial[r + 1][c] == trial[r + 1][c + 1] for r in range(n - 1) for c in range(n - 1))
+        score += 10 * int(abs(sum(map(sum, trial)) * 20 / n / n - 10))
+        if best is None or score < best[0]:
+            best = score, lines[:n]
+    return best[1]
+
+
+# ---------------------------------------------------------------- telefoon en gasten
+
+PHONE_FILE = ROOT / "eigen_telefoon.json"
+EVENING_FILE = ROOT / "eigen_avond.json"
+PHONE_PORT = 48766
+
+
+def lan_addresses():
+    """Adressen van deze computer op het eigen netwerk, het meest waarschijnlijke eerst."""
+    found = []
+    for target in ("192.168.1.1", "10.255.255.255", "172.31.255.255", "8.8.8.8"):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:      # dit verstuurt niets
+            try:
+                probe.connect((target, 9))
+                found.append(probe.getsockname()[0])
+            except OSError:
+                pass
+    try:
+        found += socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        pass
+    private = [a for a in dict.fromkeys(found) if ipaddress.ip_address(a).is_private and not a.startswith(("127.", "169.254."))]
+    return sorted(private, key=lambda a: (not a.startswith("192.168."), not a.startswith("10."), private.index(a)))
+
+
+class Phone:
+    """Een tweede, kleine server voor telefoons in huis. Staat alleen aan als je dat zelf wilt."""
+
+    def __init__(self, control):
+        self.control, self.server = control, None
+        saved = read_json(PHONE_FILE, {})
+        self.key = saved.get("sleutel") or secrets.token_urlsafe(12)
+        self.guest_key = saved.get("gasten") or secrets.token_urlsafe(6)
+        self.guests_open = bool(saved.get("open", True))
+        self.address = saved.get("adres")
+        self.wanted = bool(saved.get("aan"))
+        self.seen = 0
+
+    def save(self):
+        write_json(PHONE_FILE, {"sleutel": self.key, "gasten": self.guest_key, "open": self.guests_open,
+                                "adres": self.address, "aan": self.server is not None})
+
+    def start(self):
+        if self.server is None:
+            try:
+                self.server = Server(("0.0.0.0", PHONE_PORT), make_phone_handler(self))
+            except OSError as error:
+                raise ValueError("De telefoonkoppeling kan niet starten. Sluit een ander venster van dit programma.") from error
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+            write_log("-- telefoonkoppeling aan")
+        self.save()
+
+    def stop(self):
+        server, self.server = self.server, None
+        if server:
+            server.shutdown()
+            server.server_close()
+            write_log("-- telefoonkoppeling uit")
+        self.save()
+
+    def info(self):
+        addresses = lan_addresses()
+        address = self.address if self.address in addresses else (addresses or [None])[0]
+        if self.server is None or address is None:
+            return {"aan": self.server is not None, "adressen": addresses}
+        host, guest = (f"http://{address}:{PHONE_PORT}/{kind}/{key}" for kind, key in (("b", self.key), ("g", self.guest_key)))
+        return {"aan": True, "adressen": addresses, "adres": address, "beheer": host, "gast": guest, "qr": qr_code(host),
+                "gastqr": qr_code(guest), "open": self.guests_open}
+
+
+def make_phone_handler(phone):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 15
+
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, body, kind="application/json", status=200):
+            body = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(status)
+            for name, value in (("Content-Type", kind), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                                ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
+                                ("X-Frame-Options", "DENY"), ("Connection", "close")):
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def route(self):
+            """Geeft (soort, rest) als de sleutel in het adres klopt."""
+            parts = urlsplit(self.path).path.strip("/").split("/")
+            if len(parts) >= 2 and parts[0] in ("b", "g"):
+                right = phone.key if parts[0] == "b" else phone.guest_key
+                if secrets.compare_digest(parts[1].encode(), right.encode()):
+                    return parts[0], "/".join(parts[2:])
+            return None, ""
+
+        def do_GET(self):
+            kind, rest = self.route()
+            language = "nl" if read_json(LANGUAGE_FILE, {}).get("taal") == "nl" else "en"
+            if kind and rest == "":
+                page = PHONE_PAGE if kind == "b" else GUEST_PAGE
+                return self.reply(page.replace("@@TAAL@@", language).encode(), "text/html; charset=utf-8")
+            if kind == "b" and rest == "stand":
+                phone.seen = time.monotonic()
+                return self.reply(phone.control.phone_state())
+            if kind == "g" and rest == "stand":
+                return self.reply({"open": phone.guests_open})
+            return self.reply(b"Niet gevonden / Not found", "text/plain", 404)
+
+        def do_POST(self):
+            kind, rest = self.route()
+            size = int(self.headers.get("Content-Length") or 0) if (self.headers.get("Content-Length") or "0").isdigit() else 9999
+            if not kind or size > 4000:
+                return self.reply({"fout": "geen toegang"}, status=403)
+            try:
+                data = json.loads(self.rfile.read(size) or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError("ongeldig bericht")
+                if kind == "g" and rest == "stuur":
+                    return self.reply(phone.control.guest_message(data, self.client_address[0]))
+                if kind == "b" and rest == "doe":
+                    return self.reply(phone.control.phone_command(data) or {})
+                return self.reply({"fout": "onbekend"}, status=404)
+            except (ValueError, TypeError, KeyError, AttributeError, show.ShowError) as error:
+                return self.reply({"fout": str(error)})
+    return Handler
+
+
+def message_text(text, limit):
+    """Tekst van een gast: alles wat de laser niet kan tekenen valt weg, zoals emoji."""
+    text = unicodedata.normalize("NFKD", str(text).replace("\u2019", "'").replace("\u2026", "..."))
+    return " ".join("".join(c for c in text if " " <= c <= "~" or c.isspace()).split())[:limit].strip()
 
 
 class Server(ThreadingHTTPServer):
@@ -3076,12 +3502,20 @@ def main():
     write_log(f"-- programma gestart ({process_age():.1f} s na het klikken)")
 
     def free_port():
+        if control.phone.server:
+            control.phone.server.shutdown()
+            control.phone.server.server_close()
         server.shutdown()
         server.server_close()
     control.free_port = free_port
     threading.Thread(target=server.serve_forever, daemon=True).start()
     control.laser.start()
     control.laser.show("verbinding", [])
+    if control.phone.wanted:
+        try:
+            control.phone.start()
+        except ValueError as error:
+            write_log(f"-- {error}")
     url = f"http://127.0.0.1:{args.poort}/?s={token}"
     if sys.stdout:
         print(f"Laserbediening: {url}\nSluit het venster in de browser om te stoppen (of druk hier op Ctrl+C).", flush=True)
@@ -3343,6 +3777,50 @@ def build_scroll_a0(
 
 # ---------------------------------------------------------------- venster (HTML)
 
+PHONE_PAGE = r'''<!DOCTYPE html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0e1116"><title>Laser Control</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{margin:0;background:#0e1116;color:#e9eef5;font:17px/1.4 system-ui,sans-serif;padding:14px 14px calc(104px + env(safe-area-inset-bottom))}
+h2{font-size:15px;margin:0 0 10px;color:#9fb0c5;font-weight:600}.k{background:#181d25;border:1px solid #2b3442;border-radius:16px;padding:16px;margin-bottom:14px}
+button{font:inherit;color:inherit;background:#232b37;border:1px solid #36425a;border-radius:14px;padding:15px 12px;width:100%;touch-action:manipulation}button:active{transform:scale(.98);background:#2d3747}button:disabled{opacity:.4}
+.g{background:#35d07f;border-color:#35d07f;color:#04250f;font-weight:700}.r{display:grid;grid-template-columns:1fr 1fr;gap:10px}#uit{position:fixed;left:14px;right:14px;bottom:calc(14px + env(safe-area-inset-bottom));width:auto;background:#ef3b4d;border-color:#ef3b4d;color:#fff;font-weight:800;font-size:20px;padding:20px;box-shadow:0 0 30px 20px #0e1116}
+#nu{font-size:22px;font-weight:700;overflow-wrap:anywhere}#straks,#stand{color:#9fb0c5}#stand{display:flex;gap:8px;align-items:center;margin-bottom:8px;font-size:15px}#stand i{width:11px;height:11px;border-radius:50%;background:#59657a;flex:none}#stand i.a{background:#35d07f}#stand i.f{background:#ef3b4d}
+input[type=text]{width:100%;font:inherit;background:#0c0f13;color:inherit;border:1px solid #36425a;border-radius:12px;padding:14px;margin-bottom:10px}input[type=range]{width:100%;height:34px;accent-color:#35d07f}
+.b{display:flex;gap:8px;align-items:center;padding:10px 0;border-top:1px solid #2b3442}.b:first-child{border:0}.b div{flex:1;min-width:0;overflow-wrap:anywhere}.b small{display:block;color:#9fb0c5}.b button{width:auto;min-width:54px;padding:12px}.l{text-align:left;margin-bottom:8px}.l.nu{border-color:#35d07f;color:#35d07f}.l small{color:#9fb0c5;float:right}
+.kl{display:flex;gap:10px;margin-bottom:12px}.kl button{width:40px;height:40px;border-radius:50%;padding:0;border:3px solid transparent}.kl button.a{border-color:#fff}#m{min-height:22px;color:#ffd166;margin-top:8px}label{display:flex;gap:10px;align-items:center}input[type=checkbox]{width:22px;height:22px;accent-color:#35d07f}[hidden]{display:none!important}
+</style></head><body>
+<div class="k"><div id="stand"><i id="lamp"></i><span id="tekst"></span></div><div id="nu"></div><div id="straks"></div><div class="r" style="margin-top:14px"><button class="g" id="start"></button><button id="volgende"></button><button id="donker"></button><button id="figuren"></button></div><div id="m" role="alert"></div></div>
+<div class="k"><h2 id="tv"></h2><input type="range" id="volume" min="0" max="100"></div>
+<div class="k"><h2 id="tt"></h2><input type="text" id="bericht" maxlength="80"><div class="kl" id="kleuren"></div><button id="stuur"></button></div>
+<div class="k"><h2 id="tg"></h2><label><input type="checkbox" id="open"><span id="to"></span></label><div id="gasten" style="margin-top:8px"></div></div>
+<div class="k"><h2 id="tl"></h2><div id="lijst"></div></div>
+<button id="uit"></button>
+<script>
+const T={nl:{start:"Start de avond",pauze:"Pauze",volgende:"Volgende",donker:"Even donker",figuren:"Feestfiguren",uit:"LASER UIT",volume:"Volume van de muziek",tekst:"Tekst op de laser",stuur:"Stuur",gasten:"Berichten van gasten",open:"Gasten mogen berichten sturen",geen:"Nog geen berichten.",lijst:"Afspeellijst",leeg:"De afspeellijst is leeg. Maak hem op de computer.",weg:"Geen contact met de computer.",venster:"Het programma op de computer staat niet open.",niets:"Er speelt niets",straks:"Straks: ",goed:"Goedgekeurd, komt tussen de shows.",verstuurd:"Verstuurd.",uitok:"Uit-opdracht verstuurd. Kijk of de laser echt uit is.",ph:"Typ een korte tekst"},
+en:{start:"Start the evening",pauze:"Pause",volgende:"Next",donker:"Blackout",figuren:"Party figures",uit:"LASER OFF",volume:"Music volume",tekst:"Text on the laser",stuur:"Send",gasten:"Guest messages",open:"Guests may send messages",geen:"No messages yet.",lijst:"Playlist",leeg:"The playlist is empty. Create it on the computer.",weg:"No contact with the computer.",venster:"The program on the computer is not open.",niets:"Nothing is playing",straks:"Next: ",goed:"Approved, shown between shows.",verstuurd:"Sent.",uitok:"Off command sent. Check that the laser is really off.",ph:"Type a short text"}}["@@TAAL@@"];
+const $=i=>document.getElementById(i),K={geel:"#ffd400",groen:"#22e05a",cyaan:"#19e3ff",paars:"#e052ff",rood:"#ff4040",wit:"#fff"};let kleur="geel",mk,sleept=0;
+for(const[i,t]of[["volgende","volgende"],["donker","donker"],["figuren","figuren"],["uit","uit"],["tv","volume"],["tt","tekst"],["stuur","stuur"],["tg","gasten"],["to","open"],["tl","lijst"]])$(i).textContent=T[t];$("bericht").placeholder=T.ph;
+function zeg(t){$("m").textContent=t;clearTimeout(mk);mk=setTimeout(()=>$("m").textContent="",5000)}
+async function doe(d,ok){try{const r=await fetch(location.pathname.replace(/\/$/,"")+"/doe",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)}),a=await r.json();if(a.fout){zeg(a.fout=="venster"?T.venster:a.fout);return false}if(ok)zeg(ok);kijk();return true}catch{zeg(T.weg);return false}}
+$("uit").onclick=()=>doe({wat:"uit"},T.uitok);$("volgende").onclick=()=>doe({wat:"volgende"});$("donker").onclick=()=>doe({wat:"donker"});$("figuren").onclick=()=>doe({wat:"figuren"});$("start").onclick=()=>doe({wat:$("start").dataset.w});
+$("volume").oninput=()=>sleept=Date.now();$("volume").onchange=e=>{sleept=Date.now();doe({wat:"volume",v:+e.target.value})};$("open").onchange=e=>doe({wat:"open",aan:e.target.checked});
+$("kleuren").append(...Object.entries(K).map(([n,c])=>{const b=document.createElement("button");b.style.background=c;b.setAttribute("aria-label",n);b.className=n==kleur?"a":"";b.onclick=()=>{kleur=n;[...$("kleuren").children].forEach(x=>x.className=x==b?"a":"")};return b}));
+$("stuur").onclick=async()=>{const t=$("bericht").value.trim();if(t&&await doe({wat:"bericht",tekst:t,kleur},T.verstuurd))$("bericht").value=""};$("bericht").onkeydown=e=>{if(e.key=="Enter")$("stuur").click()};
+const tijd=s=>s==null?"":Math.floor(s/60)+":"+String(Math.floor(s%60)).padStart(2,"0");let oudB="",oudL="";
+async function kijk(){try{const n=await(await fetch(location.pathname.replace(/\/$/,"")+"/stand")).json(),a=n.avond||{};$("tekst").textContent=n.venster?n.tekst||"":T.venster;$("lamp").className=n.soort=="fout"?"f":n.aan?"a":"";$("nu").textContent=a.tekst||T.niets;$("straks").textContent=a.straks?T.straks+a.straks:"";$("start").textContent=a.loopt?T.pauze:T.start;$("start").dataset.w=a.loopt?"pauze":"start";$("start").className=a.loopt?"":"g";$("start").disabled=!(a.lijst||[]).length;$("volgende").disabled=!a.loopt;if(Date.now()-sleept>2500&&a.volume!=null)$("volume").value=a.volume;$("open").checked=n.open;
+  let k=JSON.stringify(n.berichten);if(k!=oudB){oudB=k;$("gasten").replaceChildren(...n.berichten.map(m=>{const d=document.createElement("div"),t=document.createElement("div"),s=document.createElement("small");d.className="b";t.textContent=m.tekst;s.textContent=(m.naam?m.naam+" ":"")+(m.status=="nieuw"?"":T.goed);t.append(s);d.append(t);const kn=(x,c,f,l)=>{const b=document.createElement("button");b.textContent=x;b.className=c;b.setAttribute("aria-label",l);b.onclick=f;d.append(b)};if(m.status=="nieuw")kn("✓","g",()=>doe({wat:"bericht",id:m.id,actie:"goed"}),"OK");kn("✕","",()=>doe({wat:"bericht",id:m.id,actie:"weg"}),"X");return d}));if(!n.berichten.length)$("gasten").textContent=T.geen}
+  k=JSON.stringify([a.lijst,a.nu]);if(k!=oudL){oudL=k;$("lijst").replaceChildren(...(a.lijst||[]).map((r,i)=>{const b=document.createElement("button"),s=document.createElement("small");b.className="l"+(i==a.nu?" nu":"");b.textContent=r.naam;s.textContent=r.vast||tijd(r.duur);b.append(s);b.disabled=!!r.vast;b.onclick=()=>doe({wat:"speel",i});return b}));if(!(a.lijst||[]).length)$("lijst").textContent=T.leeg}}catch{$("tekst").textContent=T.weg;$("lamp").className="f"}}
+(async function lus(){await kijk();setTimeout(lus,document.hidden?5000:1200)})();
+</script></body></html>
+'''
+GUEST_PAGE = r'''<!DOCTYPE html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0e1116"><title>Laser</title><style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 50% -10%,#1c3a4a,#0e1116 60%);color:#e9eef5;font:18px/1.45 system-ui,sans-serif;display:flex;flex-direction:column;justify-content:center;padding:24px;max-width:520px;margin:auto}
+h1{font-size:28px;line-height:1.2;margin:0 0 8px}p{color:#a9b9cc;margin:0 0 20px}input{width:100%;font:inherit;background:#0c0f13;color:inherit;border:1px solid #3b4961;border-radius:14px;padding:16px;margin-bottom:12px}button{width:100%;font:inherit;font-weight:700;background:#35d07f;color:#04250f;border:0;border-radius:14px;padding:18px}button:disabled{opacity:.4}#m{min-height:28px;margin-top:16px;font-weight:600}#t{float:right;color:#a9b9cc;font-size:14px;margin:-6px 4px 10px}
+</style></head><body><h1 id="h"></h1><p id="u"></p><form id="f"><input id="b" maxlength="40" autocomplete="off" required><span id="t">0/40</span><input id="n" maxlength="15" autocomplete="off"><button id="k"></button></form><div id="m" role="status"></div><script>
+const T={nl:{h:"Jouw tekst op de laser",u:"Typ een korte tekst. Na goedkeuring verschijnt hij tussen de shows op de muur. Emoji kan de laser niet tekenen.",b:"Bijvoorbeeld: Proost allemaal!",n:"Je naam (mag leeg)",k:"Verstuur",goed:"Verstuurd! Houd de muur in de gaten.",dicht:"Er kunnen nu geen berichten worden gestuurd.",wacht:"Even wachten, je kunt elke 10 seconden iets sturen.",vol:"Het is druk. Probeer het over een paar minuten nog eens.",leeg:"Typ eerst een tekst met letters of cijfers.",weg:"Geen verbinding. Zit je op de wifi van dit huis?"},
+en:{h:"Your text on the laser",u:"Type a short text. Once approved, it appears on the wall between the shows. The laser cannot draw emoji.",b:"For example: Cheers everyone!",n:"Your name (optional)",k:"Send",goed:"Sent! Keep an eye on the wall.",dicht:"Messages are closed right now.",wacht:"Please wait, you can send something every 10 seconds.",vol:"It is busy. Please try again in a few minutes.",leeg:"Type some letters or numbers first.",weg:"No connection. Are you on this house's wifi?"}}["@@TAAL@@"],$=i=>document.getElementById(i);
+$("h").textContent=T.h;$("u").textContent=T.u;$("b").placeholder=T.b;$("n").placeholder=T.n;$("k").textContent=T.k;try{$("n").value=localStorage.naam||""}catch{}$("b").oninput=()=>$("t").textContent=$("b").value.length+"/40";
+$("f").onsubmit=async e=>{e.preventDefault();$("k").disabled=true;try{localStorage.naam=$("n").value}catch{}try{const a=await(await fetch(location.pathname.replace(/\/$/,"")+"/stuur",{method:"POST",body:JSON.stringify({tekst:$("b").value,naam:$("n").value})})).json();$("m").textContent=T[a.fout]||(a.fout?a.fout:T.goed);if(!a.fout){$("b").value="";$("t").textContent="0/40"}}catch{$("m").textContent=T.weg}setTimeout(()=>$("k").disabled=false,1500)};
+</script></body></html>
+'''
 PAGE = r'''<!doctype html>
 <html lang="nl"><head><meta charset="utf-8"><title>Laserbediening</title>
 <link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3404,13 +3882,14 @@ dialog{background:var(--vlak);color:var(--tekst);border:1px solid var(--rand);bo
 #galerij{display:grid;grid-template-columns:repeat(10,1fr);gap:6px;max-height:46vh;overflow:auto}#galerij img{width:100%;border-radius:6px;cursor:pointer;border:2px solid transparent}#galerij img.aan{border-color:var(--groen)}
 #menu{position:fixed;background:var(--vlak2);border:1px solid var(--rand);border-radius:10px;padding:5px;display:none;z-index:8;flex-direction:column}#menu button{border:0;text-align:left}
 .kaal{background:none;border:0;padding:2px;line-height:0;flex:none}.bereik rect,.bereik circle{fill:#3b4656}.bereik .vol{fill:var(--tekst)}.bereik.zwak .vol{fill:var(--rood)}#biebpaginas{position:sticky;top:-14px;z-index:2;background:var(--vlak);margin:0 -14px 4px;padding:8px 14px 10px;border-bottom:1px solid var(--rand)}
+.avrij{display:flex;gap:8px;align-items:center;padding:9px 0;border-bottom:1px solid var(--rand);flex-wrap:wrap}.avrij b{flex:1;min-width:150px;overflow-wrap:anywhere}.avrij.nu b{color:var(--groen)}.avrij button{padding:7px 11px}.qr{width:100%;max-width:240px;display:block;margin:0 auto;border-radius:8px;image-rendering:pixelated}input[type=time]{background:#0c0f13;border:1px solid var(--rand);border-radius:8px;padding:6px 8px;color:inherit;color-scheme:dark}
 .lm{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:14px;flex:1;min-height:0}#lmbeeld{width:100%;height:100%;min-height:240px;background:#000;border:1px solid var(--rand);border-radius:12px;display:block}.meter{height:12px;background:#0c0f13;border-radius:6px;overflow:hidden;margin:4px 0 6px}.meter i{display:block;height:100%;transform-origin:left;transform:scaleX(0)}#lmraster{grid-template-columns:repeat(auto-fill,minmax(66px,1fr))}#lmtel{width:16px;height:16px;border-radius:50%;background:#444;display:inline-block}
 .waarschuwing{border-color:#8a6a1c;background:#2a2412}
 @media(max-width:1250px){.onder{grid-template-columns:280px minmax(0,1fr)}.tekenen{grid-template-columns:auto minmax(0,1fr) 270px}.twee{grid-template-columns:minmax(0,1fr) 260px}}
 </style></head><body>
 <header><h1>Laserbediening</h1><div id="stand"><button id="bereik" class="kaal"></button><i id="lampje"></i><span id="standtekst" role="status">Starten...</span><button id="laserknop">Zoek laser</button></div>
 <span id="talen"><button data-t="en" title="English"><svg viewBox="0 0 60 30" width="30" height="20" preserveAspectRatio="none" aria-hidden="true"><path fill="#012169" d="M0 0h60v30H0z"/><path stroke="#fff" stroke-width="6" d="M0 0l60 30M60 0L0 30"/><path stroke="#C8102E" stroke-width="2.4" d="M0 0l60 30M60 0L0 30"/><path stroke="#fff" stroke-width="10" d="M30 0v30M0 15h60"/><path stroke="#C8102E" stroke-width="6" d="M30 0v30M0 15h60"/></svg></button><button data-t="nl" title="Nederlands"><svg viewBox="0 0 3 2" width="30" height="20" aria-hidden="true"><path fill="#AE1C28" d="M0 0h3v.67H0z"/><path fill="#fff" d="M0 .667h3v.667H0z"/><path fill="#21468B" d="M0 1.333h3V2H0z"/></svg></button></span><button id="donker" title="Beeld weg, laser blijft klaar staan (Backspace)">Even donker</button><button id="schermvullend" title="F11">Schermvullend</button><button id="uit">LASER UIT (Esc)</button></header>
-<nav id="nav"><button data-s="live">Live</button><button data-s="tekst">Tekst</button><button data-s="tekenen">Tekenen</button><button data-s="show">Show maken</button><button data-s="livemuziek">Live muziek</button><button data-s="instellen">Instellen</button></nav>
+<nav id="nav"><button data-s="live">Live</button><button data-s="tekst">Tekst</button><button data-s="tekenen">Tekenen</button><button data-s="show">Show maken</button><button data-s="avond" id="navavond">Avond</button><button data-s="livemuziek">Live muziek</button><button data-s="instellen">Instellen</button></nav>
 <main>
 <section id="live"><div class="paginas" id="paginas"></div><div class="rij"><p class="uitleg vul" id="paginauitleg"></p><button id="webcam">Foto's maken met webcam...</button></div><label class="vink" id="viavak" hidden><input type="checkbox" id="via"> Laat de computer deze reeksen spelen (trager, maar werkt ook als de laser een reeks niet snapt)</label>
 <div class="twee"><div class="raster" id="raster"></div><div class="zij">
@@ -3442,7 +3921,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="rij" style="margin-top:10px"><button class="hoofd" id="speelrij">Speel rij</button><input type="number" id="rijsec" min="2" max="60" value="3" style="width:66px" aria-label="Seconden per plaatje"><label>sec.</label></div>
 <div class="rij" style="margin-top:8px"><button id="rijtekening">+ Tekening</button><button id="rijleeg">Leeg</button><button id="rijinshow">In show</button></div></div></div></div></section>
 
-<section id="show"><div class="rij"><select id="openshow" style="width:185px" aria-label="Show openen"></select><button id="opslaan" title="Ctrl+S">Opslaan</button><button id="bewaarals">Opslaan als...</button><button id="beheer">Mijn shows...</button><button id="muziek">Muziek kiezen...</button><button id="songknop">Songtekst...</button><span id="muzieknaam" class="uitleg">Nog geen muziek</span><button id="muziekweg" hidden>Muziek weg</button><span class="vul"></span><button id="tekortknop" style="border-color:#ff4b4b;color:#ff8f8f" hidden></button><button id="klaarboven">Show klaarzetten...</button><button id="automatisch" disabled>Automatische show</button></div>
+<section id="show"><div class="rij"><select id="openshow" style="width:185px" aria-label="Show openen"></select><button id="opslaan" title="Ctrl+S">Opslaan</button><button id="bewaarals">Opslaan als...</button><button id="beheer">Mijn shows...</button><button id="vpknop">Voorbeeldvideo...</button><button id="muziek">Muziek kiezen...</button><button id="songknop">Songtekst...</button><span id="muzieknaam" class="uitleg">Nog geen muziek</span><button id="muziekweg" hidden>Muziek weg</button><span class="vul"></span><button id="tekortknop" style="border-color:#ff4b4b;color:#ff8f8f" hidden></button><button id="klaarboven">Show klaarzetten...</button><button id="automatisch" disabled>Automatische show</button></div>
 <div class="rij"><button class="hoofd" id="speel">Speel vanaf streep (spatie)</button><button id="stop">Stop</button><button id="luister" disabled>Alleen luisteren</button><label for="volume">Volume</label><input type="range" id="volume" min="0" max="100" value="100" style="width:120px"><b id="volumetekst" style="min-width:44px"></b><button id="speakerknop"></button><label class="vink"><input type="checkbox" id="herhaalshow"> Herhalen</label><span id="tijd">0:00.0</span><span class="vul"></span>
 <label>BPM</label><input type="number" id="songbpm" step="0.01" style="width:88px" disabled><label>eerste tel</label><input type="number" id="songtel" step="0.01" style="width:80px" disabled><label class="vink"><input type="checkbox" id="vast" checked> Klik vast op maat</label><button id="opmaat" disabled>Alles op maat</button>
 <span style="display:flex;gap:6px;margin-left:auto"><button id="zoomuit" title="Uitzoomen">−</button><button id="zoompas">Hele show</button><button id="zoomin" title="Inzoomen">+</button></span></div>
@@ -3455,6 +3934,12 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen op een vaste tijd, of precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Show klaarzetten...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
+<section id="avond"><div class="rij"><button class="hoofd" id="avstart" style="font-size:17px;padding:12px 24px">Start de avond</button><button id="avvolgende" disabled>Volgende</button><b id="avnu" style="font-size:18px"></b><span class="uitleg" id="avstraks"></span></div>
+<div class="lm"><div class="zij"><div class="kaart"><div class="rij" style="margin-bottom:10px"><h2 style="margin:0">Afspeellijst</h2><span class="vul"></span><select id="avkies" aria-label="Show toevoegen"></select></div><div id="avlijst"></div><p class="uitleg" id="avplan" style="white-space:pre-line;margin-top:12px;color:var(--tekst)"></p></div>
+<div class="kaart"><div class="rij"><label for="avtussen">Figuren tussen de shows</label><input type="number" id="avtussen" min="5" max="600" style="width:80px"><label>sec.</label><label class="vink"><input type="checkbox" id="avherhaal"> Herhalen</label><label class="vink"><input type="checkbox" id="avberichten"> Berichten tonen tussen de shows</label></div><p class="uitleg" style="margin-top:10px">De lijst speelt van boven naar beneden. Een show met een vaste tijd begint precies dan: wat erboven staat vult de tijd ervoor en stopt op tijd. Wat eronder staat komt erna. Laser uit of een andere knop zet de avond op pauze.</p></div><div class="kaart"><h2>Berichten</h2><div id="berichten"></div></div></div>
+<div class="zij"><div class="kaart"><h2>Bedienen met je telefoon</h2><label class="vink"><input type="checkbox" id="telaan"> Telefoonkoppeling aan</label><div id="telvak" hidden><p class="uitleg" style="margin:10px 0">Scan met de camera van je telefoon. Je telefoon moet op dezelfde wifi zitten als deze computer. Vraagt Windows om toestemming, kies dan Toestaan.</p><canvas id="telqr" class="qr"></canvas><p class="uitleg" id="teladres" style="overflow-wrap:anywhere;font-size:12px"></p><select id="telkeus" aria-label="Netwerk" style="width:100%;margin:6px 0"></select>
+<h2 style="margin-top:18px">Code voor je gasten</h2><label class="vink"><input type="checkbox" id="gastopen"> Gasten mogen berichten sturen</label><canvas id="gastqr" class="qr" style="margin-top:10px"></canvas><p class="uitleg" id="gastadres" style="overflow-wrap:anywhere;font-size:12px"></p><div class="rij"><button id="gastgroot">Groot tonen...</button><button id="telnieuw">Nieuwe codes</button></div></div><p class="uitleg" id="telgeen" hidden>Geen netwerk gevonden. Verbind deze computer met je wifi.</p></div></div></div></section>
+
 <section id="livemuziek"><div class="rij"><button class="hoofd" id="lmstart" style="font-size:17px;padding:12px 24px">Start Live Mode</button><label for="lmbron">Geluid van</label><select id="lmbron"><option value="computer">Deze computer</option><option value="microfoon">Microfoon</option></select><label class="vink"><input type="checkbox" id="lmlaser" checked> Naar de laser</label><span class="uitleg" id="lmstatus">Uit</span><span class="vul"></span><i id="lmtel"></i><b id="lmbpm" style="min-width:110px"></b></div>
 <p class="uitleg">Bij Deze computer vraagt de browser wat je wilt delen: kies je hele scherm en zet Ook systeemaudio delen aan. Alleen het geluid wordt gebruikt, en alles blijft op je computer. Lukt dat niet, dan luistert het programma met de microfoon.</p>
 <div class="lm"><canvas id="lmbeeld"></canvas><div class="zij"><div class="kaart"><h2>Wat het geluid doet</h2>
@@ -3466,7 +3951,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
 <p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 40 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 41 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label><button id="speakermeet">Meten...</button></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -3483,7 +3968,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="rij" style="margin-top:14px"><button class="hoofd" id="nulstart">Klaarzetten</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Annuleren</button></div></dialog><dialog id="speakerdialoog" style="width:600px"><h2 style="margin-top:0">Vertraging van je speaker</h2><p class="uitleg">Een bluetooth-speaker speelt later af dan de computer denkt. Het programma start de muziek dan precies zoveel eerder, zodat laser en geluid gelijk lopen.</p>
 <div class="rij" style="margin:16px 0"><label for="speakerschuif">Speaker loopt achter</label><input type="range" id="speakerschuif" min="0" max="1" step="0.01" style="flex:1"><b id="speakertekst" style="min-width:64px;text-align:right"></b></div><p class="uitleg">Je kunt dit ook verschuiven terwijl je show speelt. Komt de laser te laat, zet hem dan lager. Komt de laser te vroeg, zet hem dan hoger.</p>
 <div class="kaart" style="margin-top:14px;background:var(--vlak2)"><h2>Zelf meten</h2><p class="uitleg">Je hoort 12 tikken. Druk op de spatiebalk, of klik op de knop, precies op elke tik die je hoort. Kijk niet naar het scherm, luister alleen.</p><div class="rij" style="margin-top:12px"><button class="hoofd" id="speakerstart">Start de tikken</button><button id="speakertik" style="flex:1;padding:16px" hidden>Tik hier (spatie)</button></div><p id="speakeruitslag" style="font-weight:600;min-height:22px;margin:12px 0 0"></p></div>
-<div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="muziekdialoog" style="width:860px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p style="margin:10px 0"><label class="vink"><input type="checkbox" id="muziekmee"> Latere nummers en beelden schuiven mee als je een begintijd verandert</label></p><p class="uitleg">Nummers mogen over elkaar heen liggen: dan hoor je ze allebei. Met een fade out van het ene en een fade in van het andere nummer lopen ze vloeiend over. Je kunt dit ook op de tijdlijn slepen. Ctrl+Z maakt alles ongedaan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div class="rij" style="margin:12px 0"><button class="hoofd" id="showuit">Deze show exporteren</button><button id="showin">Show importeren...</button><span class="uitleg" style="flex-basis:100%">Exporteren maakt een bestand met de show en alle muziek erin. Op een andere computer importeer je dat bestand, of je sleept het in dit venster.</span></div><div id="showlijst" style="min-width:680px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button type="button" onclick="this.closest('dialog').close('nee')">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
+<div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="gastdialoog" style="text-align:center"><canvas id="gastposter" style="height:74vh;border-radius:12px"></canvas><div class="rij" style="margin-top:12px;justify-content:center"><button class="hoofd" id="gastbewaar">Opslaan als plaatje</button><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="vpdialoog" style="max-width:94vw"><canvas id="vpbeeld" width="1280" height="720" style="width:min(86vw,118vh);border-radius:12px;display:block"></canvas><div class="rij" style="margin-top:12px"><button class="hoofd" id="vpspeel">Afspelen</button><input type="range" id="vpbalk" min="0" max="1000" value="0" style="flex:1" aria-label="Plek in de show"><b id="vptijd" style="min-width:110px;text-align:right"></b></div><div class="rij" style="margin-top:10px"><button id="vpopslaan">Video opslaan</button><select id="vpdeel" aria-label="Welk deel"><option value="alles">Hele show</option><option value="30">30 seconden vanaf hier</option></select><span class="uitleg vul" id="vpstand"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div><p class="uitleg" style="margin-top:8px">Dit is een nabootsing. Op de muur kan een beweging net anders zijn.</p></dialog><dialog id="muziekdialoog" style="width:860px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p style="margin:10px 0"><label class="vink"><input type="checkbox" id="muziekmee"> Latere nummers en beelden schuiven mee als je een begintijd verandert</label></p><p class="uitleg">Nummers mogen over elkaar heen liggen: dan hoor je ze allebei. Met een fade out van het ene en een fade in van het andere nummer lopen ze vloeiend over. Je kunt dit ook op de tijdlijn slepen. Ctrl+Z maakt alles ongedaan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div class="rij" style="margin:12px 0"><button class="hoofd" id="showuit">Deze show exporteren</button><button id="showin">Show importeren...</button><span class="uitleg" style="flex-basis:100%">Exporteren maakt een bestand met de show en alle muziek erin. Op een andere computer importeer je dat bestand, of je sleept het in dit venster.</span></div><div id="showlijst" style="min-width:680px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button type="button" onclick="this.closest('dialog').close('nee')">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
 <dialog id="songdialoog" style="width:760px"><h2 style="margin-top:0">Songtekst op de muziek</h2><div id="songinvoer"><p class="uitleg" id="songstand"></p><textarea id="songtekst" spellcheck="false" style="width:100%;height:230px;margin:10px 0" aria-label="Songtekst"></textarea>
 <div class="rij"><button id="songopen">Timingbestand openen...</button><button id="songtik">Meetikken op de muziek</button><button id="songlrc">Bewaar als .lrc</button></div>
 <div class="rij" style="margin-top:14px"><div class="kleuren" id="songkleur"></div><label class="vink"><input type="checkbox" id="songwissel"> Elke regel andere kleur</label><label class="vink"><input type="checkbox" id="songhoofd" checked> Hoofdletters (sneller en scherper)</label></div>
@@ -3493,7 +3978,7 @@ Gelukkig nieuwjaar</textarea>
 <div id="tikvak" hidden style="text-align:center"><p class="uitleg">Druk op spatie op het moment dat een regel begint. Backspace: een regel terug.</p><p id="tiknu" style="font-size:30px;margin:26px 0 8px;min-height:1.4em"></p><p id="tikstraks" style="font-size:19px;color:var(--zacht);min-height:1.5em"></p><p id="tiktel"></p><button class="hoofd" id="tikhier" style="font-size:20px;padding:16px 40px">Nu (spatie)</button><div class="rij" style="margin-top:20px;justify-content:center"><button id="tikterug">Regel terug</button><button id="tikklaar">Klaar, bewaar de tijden</button><button id="tikstop">Annuleren</button></div></div></dialog>
 <dialog id="camdialoog" style="width:760px"><h2 style="margin-top:0">Foto's bij de knoppen</h2><p class="uitleg">Richt de webcam op de muur, niet in de laser: de straal kan de camera beschadigen. Maak de kamer donker en laat laptop en laser stil staan. Sleep een kader om het beeld op de muur.</p>
 <div style="position:relative;margin:12px 0"><video id="cambeeld" autoplay muted playsinline style="width:100%;background:#000;border-radius:9px;display:block"></video><canvas id="camkader" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none"></canvas></div>
-<div class="rij"><select id="camkeus" aria-label="Camera"></select><label class="vink"><input type="checkbox" id="camalles"> Ook knoppen die al een foto hebben</label><span class="vul"></span><button id="camzoek">Onderzoek alle figuren</button><button id="camdicht">Sluiten</button><button class="hoofd" id="camstart">Start deze pagina</button></div><p id="camstand" role="status" style="min-height:1.5em;margin-bottom:0"></p></dialog>
+<div class="rij"><select id="camkeus" aria-label="Camera"></select><label class="vink"><input type="checkbox" id="camalles"> Ook knoppen die al een foto hebben</label><span class="vul"></span><button id="camzoek">Onderzoek alle figuren</button><button id="camdicht">Sluiten</button><button class="hoofd" id="camstart">Start deze pagina</button><button id="camalle"></button></div><p id="camstand" role="status" style="min-height:1.5em;margin-bottom:0"></p></dialog>
 <script>
 "use strict";
 const $=id=>document.getElementById(id), sleutel=new URLSearchParams(location.search).get("s")||"";
@@ -4587,6 +5072,62 @@ bluetooth staat uit op deze computer. Zet het aan bij de instellingen van Window
 Uit|Off
 klok 10|clock 10
 Man met knots|Man with club
+Avond|Evening
+Start de avond|Start the evening
+Verder met de avond|Resume the evening
+Volgende|Next
+Afspeellijst|Playlist
+Show toevoegen|Add show
+Show toevoegen...|Add show...
+Figuren tussen de shows|Figures between shows
+Berichten tonen tussen de shows|Show messages between shows
+De lijst speelt van boven naar beneden. Een show met een vaste tijd begint precies dan: wat erboven staat vult de tijd ervoor en stopt op tijd. Wat eronder staat komt erna. Laser uit of een andere knop zet de avond op pauze.|The list plays from top to bottom. A show with a fixed time starts exactly then: everything above it fills the time before and stops in time. Everything below comes after. Laser off or any other button pauses the evening.
+Bedienen met je telefoon|Control with your phone
+Telefoonkoppeling aan|Phone link on
+Scan met de camera van je telefoon. Je telefoon moet op dezelfde wifi zitten als deze computer. Vraagt Windows om toestemming, kies dan Toestaan.|Scan with your phone's camera. Your phone must be on the same wifi as this computer. If Windows asks for permission, choose Allow.
+Code voor je gasten|Code for your guests
+Gasten mogen berichten sturen|Guests may send messages
+Groot tonen...|Show large...
+Nieuwe codes|New codes
+Geen netwerk gevonden. Verbind deze computer met je wifi.|No network found. Connect this computer to your wifi.
+Berichten|Messages
+Nog geen berichten.|No messages yet.
+Opslaan als plaatje|Save as image
+Voorbeeldvideo...|Preview video...
+Afspelen|Play
+Video opslaan|Save video
+Stop de opname|Stop recording
+30 seconden vanaf hier|30 seconds from here
+Dit is een nabootsing. Op de muur kan een beweging net anders zijn.|This is a simulation. On the wall a movement may look slightly different.
+Opnemen duurt net zo lang als het filmpje. Laat dit venster open.|Recording takes as long as the video itself. Keep this window open.
+De avond staat op pauze.|The evening is paused.
+De afspeellijst is klaar.|The playlist has finished.
+De show met de vaste tijd staat al klaar.|The show with the fixed time is already armed.
+Zet eerst shows in de lijst.|Add shows to the list first.
+De lijst is leeg. Voeg hierboven shows toe.|The list is empty. Add shows above.
+Oude QR-codes werken dan niet meer. Doorgaan?|Old QR codes will stop working. Continue?
+De telefoonkoppeling kan niet starten. Sluit een ander venster van dit programma.|The phone link cannot start. Close other windows of this program.
+Na de vorige|After the previous
+Begint om|Starts at
+0:00 valt om|0:00 is at
+Wanneer|When
+Tijd|Time
+Nu spelen|Play now
+Omhoog|Up
+Omlaag|Down
+Uit de lijst|Remove from list
+niet gevonden|not found
+Figuren en berichten|Figures and messages
+Er speelt niets|Nothing is playing
+Nog een keer|Once more
+Goed|OK
+Netwerk|Network
+Plek in de show|Position in the show
+Welk deel|Which part
+Zet jouw tekst op de laser!|Put your text on the laser!
+Scan de code met je camera.|Scan the code with your camera.
+Je moet wel op de wifi zitten.|You need to be on the wifi.
+Pauze|Pause
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -4617,7 +5158,7 @@ const ZINNEN=[
 [/^De show begint (.*) om ([\d:]+) en duurt (\S+)\.$/,"The show starts on $1 at $2 and lasts $3."],[/^De show begint (.*) om ([\d:]+), (\S+) voor 0:00\.$/,"The show starts on $1 at $2, $3 before midnight."],[/^De show had al moeten beginnen en springt meteen naar het goede punt\. 0:00 is op (.*) om (.*)\.$/,"The show should have started already and will jump to the right point. Midnight is on $1 at $2."],[/^Op 0:00 zie je: (.*)$/,"At midnight you see: $1"],
 [/^(\d+) beelden passen niet$/,"$1 images do not fit"],[/^(\d+) beelden passen niet in de tijd en worden overgeslagen\..*$/,"$1 images do not fit in time and are skipped. They are marked red on the timeline."],[/^(\d+) beelden weggehaald\..*$/,"$1 images removed. The image before them stays on longer."],
 [/^(Dit blok|Het blok ervoor) duurt (\S+) sec\. te kort$/,(m,a,b)=>`${a=="Dit blok"?"This block":"The block before it"} is ${b.replace(",",".")} sec. too short`],
-[/^Bij de streep \((.*)\)$/,"At the marker ($1)"],[/^duurt ([\d:]+)$/,"lasts $1"],[/^(.*) weghalen\?$/,"Remove $1?"],[/^Gemeten: (.*) seconden\. Dit staat nu ingesteld\.$/,"Measured: $1 seconds. This is now set."],[/^Bereik: (.*?)( \((-?\d+) dBm\))?(\. Opdrachten komen nu traag aan\.)?$/,(m,a,b,c,d)=>`Signal: ${tr(a)}${b||""}${d?". Commands are arriving slowly now.":""}`],[/^Live muziek: (.*)$/,(m,a)=>"Live music: "+tr(a)],[/^(.*) staat bij je downloads \((.*) MB\)\.$/,"$1 is in your downloads ($2 MB)."],[/^(.*) importeren\.\.\.$/,"Importing $1..."],[/^(.*) is toegevoegd aan je shows\.$/,"$1 has been added to your shows."],[/^De muziek (.*) is niet gevonden\. Kies het nummer eerst opnieuw\.$/,"The music $1 was not found. Choose the song again first."],[/^De muziek (.*) ontbreekt in dit bestand\.$/,"The music $1 is missing from this file."],[/^Niet gevonden: (.*)\. Voeg dit nummer opnieuw toe\.$/,"Not found: $1. Add this song again."],
+[/^Bij de streep \((.*)\)$/,"At the marker ($1)"],[/^duurt ([\d:]+)$/,"lasts $1"],[/^(.*) weghalen\?$/,"Remove $1?"],[/^Gemeten: (.*) seconden\. Dit staat nu ingesteld\.$/,"Measured: $1 seconds. This is now set."],[/^Alle ontbrekende plaatjes \((\d+), ongeveer (\d+) min\.\)$/,"All missing pictures ($1, about $2 min)"],[/^Tussendoor: (.*)$/,(m,a)=>"In between: "+tr(a)],[/^Bericht: (.*)$/s,"Message: $1"],[/^Nu: (.*)$/,(m,a)=>"Now: "+tr(a)],[/^Straks: (.*)$/,"Next: $1"],[/^Avond \((\d+)\)$/,"Evening ($1)"],[/^Overgeslagen: (.*)$/,"Skipped: $1"],[/^((?:.*, )?)(nieuw|wacht op zijn beurt|nu op de muur|getoond)$/,(m,a,b)=>a+({nieuw:"new","wacht op zijn beurt":"waiting for its turn","nu op de muur":"now on the wall",getoond:"shown"})[b]],[/^.*(0:00 valt om|begint om) \d\d:\d\d, begint dus om .*$/s,m=>m.replace(/0:00 valt om/g,"0:00 is at").replace(/begint om/g,"starts at").replace(/begint dus om/g,"so it starts at")],[/^Bereik: (.*?)( \((-?\d+) dBm\))?(\. Opdrachten komen nu traag aan\.)?$/,(m,a,b,c,d)=>`Signal: ${tr(a)}${b||""}${d?". Commands are arriving slowly now.":""}`],[/^Live muziek: (.*)$/,(m,a)=>"Live music: "+tr(a)],[/^(.*) staat bij je downloads \((.*) MB\)\.$/,"$1 is in your downloads ($2 MB)."],[/^(.*) importeren\.\.\.$/,"Importing $1..."],[/^(.*) is toegevoegd aan je shows\.$/,"$1 has been added to your shows."],[/^De muziek (.*) is niet gevonden\. Kies het nummer eerst opnieuw\.$/,"The music $1 was not found. Choose the song again first."],[/^De muziek (.*) ontbreekt in dit bestand\.$/,"The music $1 is missing from this file."],[/^Niet gevonden: (.*)\. Voeg dit nummer opnieuw toe\.$/,"Not found: $1. Add this song again."],
 [/^(.*) is (\S+) te lang voor deze plek\..*$/,"$1 is $2 too long for this place. OK: later songs and images move along. Cancel: the songs overlap."],[/^(.*) is vervangen door (.*)\.$/,"$1 has been replaced by $2."],[/^(.*) begint nu op (.*)\.$/,"$1 now starts at $2."],
 [/^Opgeslagen als (.*)\.$/,"Saved as $1."],[/^(.*) is verwijderd\.$/,"$1 has been deleted."],[/^(.*) is weg\. Je beelden staan er nog\.$/,"$1 has been removed. Your images are still there."],
 [/^(.*) is niet te lezen\. Er is niets veranderd\.$/,"$1 cannot be read. Nothing has changed."],
@@ -4667,6 +5208,10 @@ async function vraag(wat,data={}){
   if(a.fout){meld(a.fout,true);throw new Error(a.fout)}return a}
 addEventListener("unhandledrejection",e=>e.preventDefault());
 let meldklok;function meld(t,fout){const m=$("melding");m.textContent=t;m.className=fout?"fout":"";m.style.display="block";clearTimeout(meldklok);meldklok=setTimeout(()=>m.style.display="none",fout?9000:3500)}
+/* Klok in een aparte draad: loopt ook door als dit venster achter een ander venster zit. */
+const klokken=new Map;let klokNr=0,klokDraad=null;try{klokDraad=new Worker(URL.createObjectURL(new Blob(["const k={};onmessage=e=>{const[n,ms,keer]=e.data;if(ms==null){clearInterval(k[n]);delete k[n]}else k[n]=keer?setTimeout(()=>postMessage(n),ms):setInterval(()=>postMessage(n),ms)}"],{type:"text/javascript"})));klokDraad.onmessage=e=>klokken.get(e.data)?.()}catch{}
+function elke(ms,f){if(!klokDraad){const i=setInterval(f,ms);return()=>clearInterval(i)}const n=++klokNr;klokken.set(n,f);klokDraad.postMessage([n,ms]);return()=>{klokken.delete(n);klokDraad.postMessage([n])}}
+function straks(ms,f){if(!klokDraad){setTimeout(f,ms);return}const n=++klokNr;klokken.set(n,()=>{klokken.delete(n);f()});klokDraad.postMessage([n,ms,1])}
 const kopie=x=>JSON.parse(JSON.stringify(x)), klem=(v,a,b)=>Math.max(a,Math.min(b,v));
 
 /* ---- plaatjes ---- */
@@ -4674,7 +5219,7 @@ let beweegt=null;setInterval(()=>{if(beweegt&&!document.hidden)hertekenStraks()}
 function sleutelVan(s){return s.soort=="effect"?`effect:${s.groep}:${s.nummer}`:s.soort=="figuur"?`figuur:${s.groep}:${s.nummer}`:s.soort=="reeks"||s.soort=="figuren"?`${s.soort}:${s.naam}`:null}
 let nieuweNaam;function figuurNaam(s){if(!nieuweNaam){nieuweNaam=new Map;for(const p of Object.values(D.paginas))for(const x of p)if(x.soort=="figuren")nieuweNaam.set(JSON.stringify(x.beelden),x.naam)}return nieuweNaam.get(JSON.stringify(s.beelden))}
 function naamVan(s){const n=D.namen[sleutelVan(s)];if(s.titel)return s.titel;if(n&&n.naam)return n.naam;if(s.soort=="figuren"){const x=figuurNaam(s);if(x)return x}if((s.soort=="figuur"||s.soort=="effect")&&D.figuurnamen[s.groep]?.[s.nummer])return D.figuurnamen[s.groep][s.nummer];if(s.tekst)return s.tekst;if(s.naam)return s.naam.replaceAll("_"," ");if(s.soort=="donker")return"donker";return`${s.groep} ${s.nummer}`}
-function fotoVan(s){let u=null;const nm=D.namen[sleutelVan(s)];if(s.soort=="reeks"&&!["stampede","waterhole","flock","night_hunt"].includes(s.naam))u="reeks/"+s.naam;
+function fotoVan(s){let u=null;const nm=D.namen[sleutelVan(s)];if(s.soort=="reeks"&&["stampede","waterhole","flock","night_hunt"].includes(s.naam)&&D.reeksbeeld?.[s.naam])s={soort:"figuren",naam:s.naam,beelden:[[...D.reeksbeeld[s.naam]]]};if(s.soort=="reeks"&&!["stampede","waterhole","flock","night_hunt"].includes(s.naam))u="reeks/"+s.naam;
   const fg={lines:"WLine",arcs:"WArc",bright_dots:"WBright",animation_a:"WAnimA",animation_b:"WAnimB"};if(s.soort=="figuren"){const b=s.beelden.find(x=>fg[x[0]]);if(b)u=`figuur/${fg[b[0]]}_${String(b[1]).padStart(3,"0")}`}
   if(s.soort=="figuur"){const g={"lijnen":"WLine","cirkels en spiralen":"WArc","grote stippen":"WBright","animaties 1":"WAnimA","animaties 2":"WAnimB"}[s.groep];if(g)u=`figuur/${g}_${String(s.nummer).padStart(3,"0")}`}
   if(s.soort=="effect"){const n=D.namen[sleutelVan(s)];if(n&&n.foto)u="foto/"+n.foto}
@@ -4709,7 +5254,7 @@ function toonLaser(n){toonBereik(n);volgLive(n);$("bereikmeet").disabled=n.soort
 $("laserknop").onclick=()=>{anders=true;ga("instellen");$("laserkaart").scrollIntoView();if(!stand.verbonden&&stand.soort!="bezig"&&!stand.loopt)$("laserzoek").click()};
 let anders=false;$("nav").addEventListener("click",()=>anders=true);
 $("laserzoek").onclick=()=>{stopGeluid();laserProbeer=Date.now()+30000;vraag("zoek_laser")};
-function ga(s){tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();if(s=="livemuziek")vulLiveMuziek();hertekenStraks()}
+function ga(s){tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();if(s=="livemuziek")vulLiveMuziek();if(s=="avond")openAvond();hertekenStraks()}
 $("nav").onclick=e=>e.target.dataset.s&&ga(e.target.dataset.s);
 $("uit").onclick=()=>{stopGeluid();vraag("uit")};$("donker").onclick=()=>vraag("donker");
 $("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
@@ -4754,13 +5299,16 @@ $("camkader").onpointerdown=e=>{if(camloopt)return;const r=$("camkader").getBoun
 async function openCam(id){camstroom?.getTracks().forEach(t=>t.stop());try{camstroom=await navigator.mediaDevices.getUserMedia({video:{deviceId:id?{exact:id}:undefined,width:{ideal:1280}},audio:false})}catch(e){$("camstand").textContent=e.name=="NotAllowedError"?"Geef toestemming voor de camera (icoon in de adresbalk of venstertitel) en open dit opnieuw.":"Geen webcam gevonden, of hij is al in gebruik door een ander programma.";$("camstart").disabled=true;return}
   $("camstart").disabled=false;$("camstand").textContent="";$("cambeeld").srcObject=camstroom;await $("cambeeld").play();const l=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind=="videoinput"),nu=camstroom.getVideoTracks()[0].getSettings().deviceId;$("camkeus").replaceChildren(...l.map((d,i)=>{const o=document.createElement("option");o.value=d.deviceId;o.textContent=d.label||"Camera "+(i+1);o.selected=d.deviceId==nu;return o}));tekenKader()}
 $("camkeus").onchange=e=>openCam(e.target.value);
-$("webcam").onclick=()=>{const n=inhoud(pagina).filter(s=>sleutelVan(s)).length;if(!n){meld("Deze pagina heeft al getekende voorbeelden. Kies bijvoorbeeld Laseranimaties of Bewegende figuren.");return}$("camdialoog").showModal();openCam()};
+$("webcam").onclick=()=>{const n=inhoud(pagina).filter(s=>sleutelVan(s)).length,z=zonderPlaatje().length;$("camalle").textContent=`Alle ontbrekende plaatjes (${z}, ongeveer ${Math.ceil(z*5.5/60)} min.)`;$("camalle").hidden=!z;$("camstart").disabled=!n;if(!n&&!z){meld("Deze pagina heeft al getekende voorbeelden. Kies bijvoorbeeld Laseranimaties of Bewegende figuren.");return}$("camdialoog").showModal();openCam()};
 $("camdialoog").onclose=()=>{camloopt=false;camstroom?.getTracks().forEach(t=>t.stop());camstroom=null};$("camdicht").onclick=()=>$("camdialoog").close();
 const MC=150,werk=document.createElement("canvas");werk.width=werk.height=MC;const wc=werk.getContext("2d",{willReadFrequently:true});
 async function kijk(aantal){ // helderste waarde van een paar beelden, zodat ook een half getekend figuur heel wordt
   const v=$("cambeeld"),[x,y,u,w]=kaderC,B=v.videoWidth,H=v.videoHeight,bw=(u-x)*B,bh=(w-y)*H,s=Math.min(MC/bw,MC/bh);let uit=null;
   for(let i=0;i<aantal;i++){wc.fillStyle="#000";wc.fillRect(0,0,MC,MC);wc.drawImage(v,x*B,y*H,bw,bh,(MC-bw*s)/2,(MC-bh*s)/2,bw*s,bh*s);const d=wc.getImageData(0,0,MC,MC).data;if(!uit)uit=new Uint8ClampedArray(d);else for(let j=0;j<d.length;j++)if(d[j]>uit[j])uit[j]=d[j];await slaap(45)}return uit}
-$("camstart").onclick=async()=>{if(camloopt){camloopt=false;return}camloopt=true;$("camstart").textContent="Stop";const p=pagina,l=inhoud(p).filter(s=>{const k=sleutelVan(s);return k&&($("camalles").checked||!(D.namen[k]?.cam||D.namen[k]?.donker))});let goed=0,donker=0;
+/* Een pagina, of alle ontbrekende plaatjes van alle paginas achter elkaar. */
+const zonderPlaatje=()=>{const al=new Set;return Object.values(D.paginas).flat().filter(s=>{const k=sleutelVan(s);if(!k||al.has(k)||D.namen[k]?.cam||D.namen[k]?.donker||s.soort!="effect"&&fotoVan(s))return false;al.add(k);return true})};
+$("camalle").onclick=()=>$("camstart").onclick({alle:true});
+$("camstart").onclick=async e=>{if(camloopt){camloopt=false;return}camloopt=true;$("camstart").textContent="Stop";$("camalle").disabled=true;const p=pagina,l=e?.alle?zonderPlaatje():inhoud(p).filter(s=>{const k=sleutelVan(s);return k&&($("camalles").checked||!(D.namen[k]?.cam||D.namen[k]?.donker))});let goed=0,donker=0;
   try{await vraag("donker");await slaap(1800);const leeg=await kijk(6);
     for(let n=0;n<l.length&&camloopt;n++){const s=l[n],k=sleutelVan(s);$("camstand").textContent=`${n+1} van ${l.length}: ${naamVan(s)}. Nog ongeveer ${Math.ceil((l.length-n)*5.5/60)} min.`;await vraag("toon",{stap:s,naam:naamVan(s)});
       for(let i=0;i<20&&camloopt;i++){await slaap(150);const q=await(await fetch("/stand",{headers:{"X-Sleutel":sleutel}})).json();if(q.soort=="fout")throw new Error("laser");if(q.tekst=="Aan: "+naamVan(s))break}
@@ -4768,7 +5316,7 @@ $("camstart").onclick=async()=>{if(camloopt){camloopt=false;return}camloopt=true
       for(let i=0;i<6&&camloopt;i++){const d=await kijk(4),o=c.createImageData(MC,MC);let raakt=0;for(let j=0;j<d.length;j+=4){let m=0;for(let q=0;q<3;q++){const v=Math.min(255,Math.max(0,d[j+q]-leeg[j+q]-14)*1.7);o.data[j+q]=v;m=Math.max(m,v)}o.data[j+3]=255;if(m>60)raakt++}licht=Math.max(licht,raakt);c.putImageData(o,i*MC,0);await slaap(170)}
       if(!camloopt)break;const nm=D.namen[k]={...D.namen[k]};delete nm.cam;delete nm.donker;if(licht<12){nm.donker=true;donker++}else{nm.cam=(await vraag("plaatje",{sleutel:k,foto:strook.toDataURL("image/jpeg",.85)})).cam;goed++}await vraag("namen",{namen:D.namen})}
     $("camstand").textContent=`${camloopt?"Klaar":"Gestopt"}: ${goed} foto's gemaakt${donker?`, ${donker} bleven donker`:""}.`}catch{$("camstand").textContent="Gestopt: de laser reageerde niet. Wat al gelukt was, is bewaard."}
-  camloopt=false;$("camstart").textContent="Start deze pagina";vraag("donker");vulLive()};
+  camloopt=false;$("camalle").disabled=false;$("camstart").textContent="Start deze pagina";vraag("donker");vulLive()};
 /* Alle ingebouwde figuren een voor een, om na te gaan welk nummer op deze laser welk figuur is. */
 $("camzoek").onclick=async()=>{if(camloopt)return;camloopt=true;$("camstart").textContent="Stop";$("camzoek").disabled=true;const Z=480,k=document.createElement("canvas");k.width=k.height=Z;const kc=k.getContext("2d",{willReadFrequently:true});
   const neem=async aantal=>{const v=$("cambeeld"),[x,y,u,w]=kaderC,B=v.videoWidth,H=v.videoHeight,bw=(u-x)*B,bh=(w-y)*H,s=Math.min(Z/bw,Z/bh);let uit=null;for(let i=0;i<aantal;i++){kc.fillStyle="#000";kc.fillRect(0,0,Z,Z);kc.drawImage(v,x*B,y*H,bw,bh,(Z-bw*s)/2,(Z-bh*s)/2,bw*s,bh*s);const d=kc.getImageData(0,0,Z,Z).data;if(!uit)uit=new Uint8ClampedArray(d);else for(let j=0;j<d.length;j++)if(d[j]>uit[j])uit[j]=d[j];await slaap(40)}return uit};
@@ -5050,11 +5598,11 @@ async function openBestanden(l,vervang,plek){const pak=l.find(f=>/\.(lasershow|z
 addEventListener("dragover",e=>{if([...e.dataTransfer.types].includes("Files"))e.preventDefault()});addEventListener("drop",e=>{if(e.dataTransfer.files.length){e.preventDefault();const l=[...e.dataTransfer.files],p=tab=="show"&&S.muziek&&e.target==cvl?opLijn(e):null;ga("show");openBestanden(l,false,p&&["strook","tijd"].includes(p.soort)?vastOp(p.t):undefined)}});
 
 /* ---- muziek ---- */
-let ctx,begrenzer,audio=null,bron=null,strook=null,luisterStart=null,geplandVoor=null,muziekStraks=false;
+let ctx,bus,begrenzer,audio=null,bron=null,strook=null,luisterStart=null,geplandVoor=null,muziekStraks=false;
 let regelaar;const volume=()=>(+$("volume").value/100)**2;
 function zetVolume(){$("volumetekst").textContent=$("volume").value+"%";if(regelaar)regelaar.gain.setTargetAtTime(volume(),ctx.currentTime,.03);try{localStorage.volume=$("volume").value}catch{}}
 try{$("volume").value=localStorage.volume??100}catch{}$("volumetekst").textContent=$("volume").value+"%";$("volume").oninput=zetVolume;
-const maakCtx=()=>{if(!ctx){ctx=new AudioContext({latencyHint:"playback"});regelaar=ctx.createGain();regelaar.gain.value=volume();regelaar.connect(ctx.destination);begrenzer=ctx.createDynamicsCompressor();const na=ctx.createGain();for(const[k,v]of Object.entries({threshold:-2,knee:0,ratio:20,attack:.002,release:.15}))begrenzer[k].value=v;na.gain.value=.88;begrenzer.connect(na).connect(regelaar)}if(ctx.state=="suspended")ctx.resume();return ctx};
+const maakCtx=()=>{if(!ctx){ctx=new AudioContext({latencyHint:"playback"});regelaar=ctx.createGain();regelaar.gain.value=volume();regelaar.connect(ctx.destination);bus=ctx.createGain();bus.connect(regelaar);begrenzer=ctx.createDynamicsCompressor();const na=ctx.createGain();for(const[k,v]of Object.entries({threshold:-2,knee:0,ratio:20,attack:.002,release:.15}))begrenzer[k].value=v;na.gain.value=.88;begrenzer.connect(na).connect(bus)}if(ctx.state=="suspended")ctx.resume();return ctx};
 const vertraging=()=>klem(+$("vertraging").value||0,-1,3);
 /* Elk nummer is een losse strook met een eigen bestand. t: begin op de tijdlijn, duur: hoe lang je hem hoort, van: waar het nummer in het bestand begint, knip: wat er van het begin af is, heel: hoe lang het hele nummer is, in/uit: fades in seconden, db: volume, spoor: 0 of 1. */
 const geluiden=new Map,klaarOp=m=>m.t+(m.duur||0),basis=m=>rond(m.t-(m.knip||0)),sterk=db=>10**((db||0)/20);
@@ -5167,16 +5715,16 @@ $("songbpm").onchange=e=>{const v=+e.target.value;nieuweMaat(v>=40&&v<=220?{bpm:
 function startGeluid(epoch,vanaf){stopBron();const c=maakCtx();const over=epoch-Date.now()/1000-(c.outputLatency||c.baseLatency||0)-vertraging();if(vanaf>=audio.duration)return;const nul=c.currentTime+Math.max(0,over);if(over<0)vanaf-=over;bron=[];
   for(const m of nummers()){const s=Math.max(m.t,vanaf),z=klaarOp(m);if(z-s<.01)continue;const at=nul+s-vanaf,u0=s-m.t,k=sterk(m.db),b=c.createBufferSource(),g=c.createGain();b.buffer=geluidVan(m).buf;g.gain.value=k*fade(m,u0);
     const punt=(a,e)=>{a=Math.max(a,u0);if(e-a<.005)return;g.gain.setValueAtTime(k*fade(m,a),at+a-u0);for(let i=1;i<=48;i++){const u=a+(e-a)*i/48;g.gain.linearRampToValueAtTime(k*fade(m,Math.min(u,m.duur)),at+u-u0)}};if(m.in>0)punt(0,m.in);if(m.uit>0)punt(m.duur-m.uit,m.duur);
-    b.connect(g).connect(audio.druk?begrenzer:regelaar);b.start(at,(m.van||0)+(m.knip||0)+u0,z-s);bron.push(b)}}
+    b.connect(g).connect(audio.druk?begrenzer:bus);b.start(at,(m.van||0)+(m.knip||0)+u0,z-s);bron.push(b)}}
 function stopBron(){if(bron){for(const b of bron)try{b.stop()}catch{}bron=null}}function stopGeluid(){stopBron();luisterStart=null;geplandVoor=null;muziekStraks=false}
 /* Na een wijziging tijdens het spelen: meteen verder met het nieuwe geluid. */
 function herstartGeluid(){if(!bron)return;if(!audio){stopGeluid();return}const t=lopend();if(t==null){if(stand.show&&!losseShow&&!muziekStraks)startGeluid(stand.show.begin,stand.show.seek);return}startGeluid(Date.now()/1000+.08,t+.08)}
 $("luister").onclick=()=>{if(stand.loopt){meld("Er loopt al een show.",true);return}const e=Date.now()/1000+.25+Math.max(0,vertraging());startGeluid(e,streep);luisterStart=e-streep};
 const lopend=()=>{const n=Date.now()/1000;if(stand.show&&!losseShow){let t=n-stand.show.nul+stand.show.basis;if(stand.show.herhaal&&t>duur())t=stand.show.basis<0?t:(t-stand.show.seek)%stand.show.herhaal+stand.show.seek;return n>=stand.show.begin-.3?t:null}if(luisterStart!=null){const t=n-luisterStart;if(audio&&t<audio.duration)return Math.max(0,t);stopGeluid()}return null};
-async function speel(){if(!S.b.length){meld("Je show is nog leeg. Klik onderaan beelden aan.",true);return}stopGeluid();if(audio)maakCtx();const tot=audio?audio.duration:duur();let v=streep;if(v>Math.max(tot,duur())-.6)v=0;clearTimeout(bewaarklok);const a=await vraag("speel",{stappen:stappen(tot),vanaf:v,titel:"Show",herhalen:$("herhaalshow").checked,muziek:!!audio,aanloop:audio?Math.max(0,vertraging()):0});bewaar(!!S.vuil);start(a)}
+async function speel(avond){if(!S.b.length){meld("Je show is nog leeg. Klik onderaan beelden aan.",true);return}stopGeluid();if(audio)maakCtx();const tot=audio?audio.duration:duur();let v=streep;if(v>Math.max(tot,duur())-.6)v=0;clearTimeout(bewaarklok);const a=await vraag("speel",{stappen:stappen(tot),vanaf:v,titel:"Show",herhalen:avond!==true&&$("herhaalshow").checked,muziek:!!audio,aanloop:audio?Math.max(0,vertraging()):0});bewaar(!!S.vuil);start(a)}
 let startNr=0;
 function start(a){startNr++;losseShow=false;stand.show=a.show;stand.loopt=true;if(tekort.size)meld(tekort.size==1?"1 beeld past niet in de tijd en wordt overgeslagen. Het staat rood op de tijdlijn.":`${tekort.size} beelden passen niet in de tijd en worden overgeslagen. Ze staan rood op de tijdlijn.`);if(audio){geplandVoor=a.show.nul;if(a.show.begin-Date.now()/1000>90)muziekStraks=true;else startGeluid(a.show.begin,a.show.seek)}}
-$("speel").onclick=speel;$("stop").onclick=()=>{const t=lopend();if(t!=null)streep=Math.max(0,t);stopGeluid();if(stand.loopt)vraag("uit");stand.show=null;tekenLijn()};
+$("speel").onclick=()=>speel();$("stop").onclick=()=>{const t=lopend();if(t!=null)streep=Math.max(0,t);stopGeluid();if(stand.loopt)vraag("uit");stand.show=null;tekenLijn()};
 $("opmaat").onclick=async()=>{if(!S.b.length)return;if(nummers().length>1){wijzig(()=>{const l=[...S.b].sort((a,b)=>a.t-b.t),aan=$("vast").checked;$("vast").checked=true;const e=l.map(eind),n=l.map(b=>vastOp(b.t));for(let i=1;i<n.length;i++)if(n[i]<=n[i-1])n[i]=n[i-1]+60/lied(n[i-1]).bpm;l.forEach((b,i)=>{const vast=l[i+1]&&l[i+1].t-e[i]<.05;b.t=rond(n[i]);const z=vast?n[i+1]:Math.max(n[i]+.5,vastOp(e[i]));b.seconden=rond(l[i+1]?Math.min(z,n[i+1])-n[i]:z-n[i])});$("vast").checked=aan});return}const a=await vraag("op_maat",{stappen:stappen(),bpm:S.muziek.bpm,eerste:S.muziek.eerste});wijzig(()=>S.b=uitStappen(a.stappen))};
 $("automatisch").onclick=async()=>{const tk=S.b.filter(b=>b.karaoke);if(tk.length){if(!confirm("Je songtekst blijft staan. De lege stukken worden gevuld met figuren op de maat; andere blokken verdwijnen. Doorgaan?"))return;let n;wijzig(()=>{S.b=tk;n=vulLeeg(4)});meld(`${n} figuren toegevoegd tussen de tekst.`);return}if(S.b.length&&!confirm("Dit vervangt je huidige show. Met Ctrl+Z kun je terug. Doorgaan?"))return;const a={stappen:[]},alles=[];for(const m of nummers()){const slot=eindeLied(m),q=await vraag("automatisch",{naam:m.naam,sterkte:audio.sterkte.slice(Math.round(m.t*10),Math.round(slot*10)),bpm:m.bpm,eerste:rond(m.eerste-m.t)});a.stappen.push(...q.stappen);alles.push(...uitStappen(q.stappen).map(b=>({...b,t:rond(b.t+m.t),seconden:rond(Math.min(b.seconden,slot-m.t-b.t))})).filter(b=>b.seconden>=.5))}wijzig(()=>{S.b=alles;gekozen=new Set;streep=0});$("zoompas").click();meld(`Show van ${a.stappen.length} beelden gemaakt. Pas aan wat je wilt en druk op Speel.`)};
 function vulShows(){const s=$("openshow"),o=(t,v,d)=>{const e=document.createElement("option");e.textContent=t;e.value=v;if(d)e.disabled=true;return e};s.replaceChildren(o("Show openen...",""),o("Nieuwe lege show","\0"),...D.sjablonen.map(n=>o("Aftelshow: "+n,n)),...(D.shows.length?[o("Bewaard:","",true)]:[]),...D.shows.map(n=>o(n,n)));s.selectedIndex=0;toonNaam()}
@@ -5227,9 +5775,9 @@ $("nulstart").onclick=async()=>{const n=nulKijk();if(n==null)return;if(vastBegin
 async function middernacht(oefenen,nul=nulBlokTijd()){stopGeluid();if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(audio?audio.duration:0),feest:$("feest").checked,oefenen,nul,tijd:new Date($("nultijd").value)/1000});a.show.klaar=oefenen==null;start(a);if(oefenen==null)meld("De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.")}
 $("oefen15").onclick=()=>middernacht(-15);
 /* Vangnet: loopt de show, maar is er om wat voor reden ook geen muziek, dan start die alsnog op de goede plek. */
-setInterval(()=>{if(!stand.show||losseShow||!audio||bron||muziekStraks||luisterStart!=null||meting)return;const t=lopend();if(t!=null&&t>.5&&t<audio.duration-1)startGeluid(Date.now()/1000+.08,t+.08)},1000);
+elke(1000,()=>{if(!stand.show||losseShow||!audio||bron||muziekStraks||luisterStart!=null||meting)return;const t=lopend();if(t!=null&&t>.5&&t<audio.duration-1)startGeluid(Date.now()/1000+.08,t+.08)});
 /* Muziek pas vlak voor het begin inplannen: de geluidsklok loopt over uren niet precies gelijk met de computerklok. */
-setInterval(()=>{const s=stand.show;if(muziekStraks&&s&&s.begin-Date.now()/1000<90){muziekStraks=false;startGeluid(s.begin,s.seek)}},1000);
+elke(1000,()=>{const s=stand.show;if(muziekStraks&&s&&s.begin-Date.now()/1000<90){muziekStraks=false;startGeluid(s.begin,s.seek)}});
 
 /* ---- instellen ---- */
 let formaatklok,formaatVast=0;const toonFormaat=v=>{document.querySelectorAll(".formaat").forEach(e=>e.value=v);document.querySelectorAll(".formaattekst").forEach(e=>e.textContent=v)};
@@ -5252,6 +5800,85 @@ let klaar=false;$("afsluiten").onclick=async()=>{klaar=true;stopLive();stopGelui
 try{navigator.locks?.request("laserbediening",{mode:"shared"},()=>new Promise(()=>{}))}catch{}
 addEventListener("beforeunload",e=>{if(!klaar&&klaarVoor()>1){e.preventDefault();e.returnValue=""}});
 addEventListener("pagehide",()=>{if(!klaar)navigator.sendBeacon("/dicht?s="+encodeURIComponent(sleutel),JSON.stringify({venster:"@@VENSTER@@"}))});
+
+/* ---- avond: afspeellijst, telefoon en gasten ---- */
+/* De lijst speelt van boven naar beneden, met figuren ertussen. Een show met een vaste tijd begint precies dan; alles wat erboven staat vult de tijd tot dat moment. */
+let AV={lijst:[],tussen:20,herhaal:true,berichten:true},AR={loopt:false},avInfo={},avKlok,avBezig=false;
+const KNIP=40,avTijd=s=>s==null?"":klokTekst(s,0),avNu=()=>Date.now()/1000;
+const bewaarAvond=()=>{vraag("avond",AV);tekenAvond()},houAR=()=>{try{sessionStorage.avond=JSON.stringify(AR)}catch{}};
+/* Eerstvolgende keer dat de klok deze tijd aanwijst. Tot 8 uur geleden telt als voorbij. */
+function vastMoment(r){const[u,m]=r.vast.tijd.split(":").map(Number),d=new Date;d.setHours(u,m,0,0);let t=d/1000;const nu=avNu();if(t<nu-8*3600)t+=86400;else if(t>nu+16*3600)t-=86400;return t}
+const vastBeginT=r=>vastMoment(r)-(r.vast.soort=="nul"?avInfo[r.naam]?.nul||0:0);
+const volgendeVast=()=>{for(let i=AR.seg;i<AV.lijst.length;i++){const r=AV.lijst[i];if(r.vast)return{i,r,begin:vastBeginT(r)}}return null};
+function volgendeGewone(){if(AR.sprong!=null)return AR.sprong;const v=volgendeVast(),tot=v?v.i:AV.lijst.length;if(AR.volg<tot)return AR.volg;if(AV.herhaal&&tot>AR.seg){AR.volg=AR.seg;return AR.volg}return null}
+async function openStil(n){const a=await vraag("open",{naam:n});stopGeluid();showOud=[];showVerder=[];S.b=uitStappen(a.stappen);gekozen=new Set;streep=0;S.naam=D.shows.includes(n)?n:null;S.muziek=a.muziek;$("songtekst").value=a.muziek?.tekst||"";bewerk=null;naWijziging();await haalMuziek();bewaar(false);if(tab=="show")$("zoompas").click()}
+async function startAvond(){if(AR.loopt)return;if(!AV.lijst.length){meld("Zet eerst shows in de lijst.",true);return}if(S.b.length&&S.vuil&&!confirm("Je laatste wijzigingen zijn nog niet opgeslagen. Toch een andere show openen?"))return;
+  if(klaarVoor()>1&&!confirm("Je show staat klaar en stopt dan. Toch doorgaan?"))return;await haalInfo();stopGeluid();stopLive();stand.show=null;maakCtx();let seg=0;AV.lijst.forEach((r,i)=>{if(r.vast&&vastBeginT(r)<avNu()-2)seg=i+1});if(seg>=AV.lijst.length)seg=0;
+  const vanaf=AR.pauze!=null&&AR.pauze>=seg?AR.pauze:seg;AR={loopt:true,seg,volg:vanaf,fase:"tussen",sinds:0,nu:null,sprong:null};await naarTussen(true);avTik()}
+async function naarTussen(direct){AR.fase="tussen";AR.nu=null;AR.sinds=direct?avNu()-AV.tussen:avNu();AR.gestart=avNu();houAR();await vraag("tussen",{berichten:AV.berichten});tekenAvond()}
+function pauzeer(t){if(!AR.loopt)return;AR={loopt:false,pauze:AR.fase=="show"?AR.nu:AR.volg};houAR();tekenAvond();if(t)meld(t)}
+async function stopAvond(){pauzeer();stopGeluid();await vraag("uit")}
+/* Muziek zacht laten verdwijnen als een show halverwege stopt. */
+async function fadeWeg(){if(bron&&ctx){regelaar.gain.setTargetAtTime(0,ctx.currentTime,.5);await slaap(1800)}stopGeluid();if(regelaar){regelaar.gain.cancelScheduledValues(0);regelaar.gain.setValueAtTime(volume(),ctx.currentTime)}}
+async function avShow(i){const r=AV.lijst[i];AR.sprong==i?AR.sprong=null:AR.volg=i+1;await openStil(r.naam);if(!AR.loopt)return;streep=0;await speel(true);Object.assign(AR,{fase:"show",nu:i,sinds:avNu(),einde:stand.show?.einde??0,gezien:false,knip:false});houAR();tekenAvond()}
+async function avVast(v){await openStil(v.r.naam);if(!AR.loopt)return;const nul=v.r.vast.soort=="nul"?nulBlokTijd()??0:0;let tijd=vastMoment(v.r);if(nul==0)tijd=Math.max(tijd,avNu()+4);AR.seg=AR.volg=v.i+1;AR.sprong=null;
+  if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(audio?audio.duration:0),feest:true,nul,tijd});a.show.klaar=true;start(a);Object.assign(AR,{fase:"show",nu:v.i,sinds:avNu(),einde:a.show.einde,gezien:false,knip:false,wacht:a.show.begin});houAR();tekenAvond()}
+async function avTik(){if(!AR.loopt||avBezig||klaar)return;avBezig=true;try{const nu=avNu(),v=volgendeVast();
+  if(AR.fase=="show"){if(stand.show){AR.gezien=true;AR.einde=stand.show.einde;if(v&&v.i!=AR.nu&&nu>v.begin-KNIP){AR.knip=true;await fadeWeg();await naarTussen()}return}
+    if(!AR.gezien&&nu-AR.sinds<5)return;if(nu<AR.einde-1.5&&!AR.knip){pauzeer("De avond staat op pauze.");return}await naarTussen();return}
+  if(!stand.tussen&&nu-AR.gestart>6){pauzeer("De avond staat op pauze.");return}
+  if(v&&nu>=v.begin-KNIP+4){await avVast(v);return}
+  const n=volgendeGewone();if(n==null&&!v){if(!AV.herhaal||!AV.lijst.length){await stopAvond();AR.pauze=null;meld("De afspeellijst is klaar.")}return}
+  if(n!=null&&nu-AR.sinds>=AV.tussen&&(!v||v.begin-nu>90))await avShow(n)}
+  catch(e){if(AR.loopt){const n=AR.volg;meld(`Overgeslagen: ${AV.lijst[Math.max(0,n-1)]?.naam||""}`,true);try{await naarTussen()}catch{}}}finally{avBezig=false}}
+async function avVolgende(){if(!AR.loopt)return;if(AR.wacht>avNu()&&AR.fase=="show"&&stand.show?.klaar){meld("De show met de vaste tijd staat al klaar.");return}if(AR.fase=="show"){AR.knip=true;await fadeWeg();await naarTussen(true)}else AR.sinds=0;avTik()}
+async function avSpeel(i){if(AV.lijst[i]?.vast)return;if(!AR.loopt)await startAvond();if(!AR.loopt)return;AR.sprong=i;await avVolgende()}
+async function haalInfo(){avInfo=(await vraag("show_info")).shows;tekenAvond()}
+/* Teken de lijst */
+function tekenAvond(){const k=(t,f,u,l)=>{const b=document.createElement("button");b.textContent=t;b.disabled=!!u;b.onclick=f;if(l){b.title=l;b.setAttribute("aria-label",l)}return b},v=AR.loopt?volgendeVast():null,straks=AR.loopt?volgendeGewone():null;
+  $("avstart").textContent=AR.loopt?"Pauze":AR.pauze!=null?"Verder met de avond":"Start de avond";$("avstart").classList.toggle("hoofd",!AR.loopt);$("avvolgende").disabled=!AR.loopt;
+  if(!$("avlijst").contains(document.activeElement)||document.activeElement.tagName=="BUTTON")$("avlijst").replaceChildren(...AV.lijst.map((r,i)=>{const d=document.createElement("div");d.className="avrij"+(AR.loopt&&AR.nu===i?" nu":"");const info=avInfo[r.naam],b=document.createElement("b"),s=document.createElement("span"),sel=document.createElement("select"),t=document.createElement("input");b.textContent=r.naam;s.className="uitleg";s.textContent=info?avTijd(info.duur):"niet gevonden";
+    for(const[w,n]of[["","Na de vorige"],["begin","Begint om"],["nul","0:00 valt om"]]){const o=document.createElement("option");o.value=w;o.textContent=n;if(w=="nul"&&info?.nul==null)o.disabled=true;sel.append(o)}sel.value=r.vast?.soort||"";sel.setAttribute("aria-label","Wanneer");sel.onchange=()=>{r.vast=sel.value?{soort:sel.value,tijd:r.vast?.tijd||(sel.value=="nul"?"00:00":"23:50")}:null;sel.blur();bewaarAvond()};
+    t.type="time";t.value=r.vast?.tijd||"";t.hidden=!r.vast;t.setAttribute("aria-label","Tijd");t.onchange=()=>{if(t.value){r.vast.tijd=t.value;t.blur();bewaarAvond()}};const wissel=j=>{[AV.lijst[i],AV.lijst[j]]=[AV.lijst[j],AV.lijst[i]];bewaarAvond()},vastL=AR.loopt;
+    d.append(b,s,sel,t,k("\u25B6",()=>avSpeel(i),!!r.vast,"Nu spelen"),k("\u2191",()=>wissel(i-1),!i||vastL,"Omhoog"),k("\u2193",()=>wissel(i+1),i==AV.lijst.length-1||vastL,"Omlaag"),k("\u2715",()=>{AV.lijst.splice(i,1);bewaarAvond()},vastL,"Uit de lijst"));return d}));
+  if(!AV.lijst.length)$("avlijst").textContent="De lijst is leeg. Voeg hierboven shows toe.";$("avkies").replaceChildren(...["",...D.shows,...D.sjablonen].map(n=>{const o=document.createElement("option");o.value=n;o.textContent=n?(D.sjablonen.includes(n)?"Aftelshow: "+n:n):"Show toevoegen...";return o}));$("avkies").disabled=AR.loopt;
+  const nu=!AR.loopt?"":AR.fase=="show"?AV.lijst[AR.nu]?.naam:"Figuren en berichten",st=v&&(straks==null||v.begin-avNu()<90)?`${v.r.naam} (${new Date(v.begin*1000).toLocaleTimeString("nl-NL",{hour:"2-digit",minute:"2-digit"})})`:straks!=null?AV.lijst[straks]?.naam:"";$("avnu").textContent=nu?`Nu: ${nu}`:"Er speelt niets";$("avstraks").textContent=AR.loopt&&st?`Straks: ${st}`:"";
+  vraag("avond_stand",{loopt:AR.loopt,tekst:nu||null,straks:st||null,nu:AR.loopt?AR.nu:null,volume:+$("volume").value,lijst:AV.lijst.map(r=>({naam:r.naam,duur:avInfo[r.naam]?.duur,vast:r.vast?.tijd||null}))}).catch(()=>{});toonPlan()}
+/* Hoe laat ongeveer wat speelt */
+function toonPlan(){const l=AV.lijst.filter(r=>r.vast).map(r=>`${r.naam}: ${r.vast.soort=="nul"?"0:00 valt om":"begint om"} ${r.vast.tijd}, begint dus om ${new Date(vastBeginT(r)*1000).toLocaleTimeString("nl-NL")}`);$("avplan").textContent=l.join("\n")}
+$("avstart").onclick=()=>AR.loopt?stopAvond():startAvond();$("avvolgende").onclick=avVolgende;$("avkies").onchange=e=>{const n=e.target.value;e.target.blur();if(n){AV.lijst.push({naam:n,vast:null});bewaarAvond()}};
+$("avtussen").onchange=e=>{AV.tussen=klem(+e.target.value||0,5,600);e.target.value=AV.tussen;bewaarAvond()};$("avherhaal").onchange=e=>{AV.herhaal=e.target.checked;bewaarAvond()};$("avberichten").onchange=e=>{AV.berichten=e.target.checked;bewaarAvond()};
+/* Opdrachten van de telefoon */
+async function telefoonDoet(o){const f={start:startAvond,pauze:stopAvond,volgende:avVolgende,speel:()=>avSpeel(o.i),donker:async()=>{pauzeer();stopGeluid();await vraag("donker")},figuren:async()=>{pauzeer();stopGeluid();await vraag("tussen",{berichten:true})},berichtnu:async()=>{if(!AR.loopt&&!stand.loopt)await vraag("tussen",{eenmalig:true})},volume:()=>{$("volume").value=o.v;zetVolume();tekenAvond()}}[o.wat];if(f)try{await f()}catch{}}
+/* Telefoon en gasten */
+function tekenQR(cv,l){const n=l.length+8,m=Math.max(4,Math.floor(560/n));cv.width=cv.height=n*m;const c=cv.getContext("2d");c.fillStyle="#fff";c.fillRect(0,0,cv.width,cv.height);c.fillStyle="#000";l.forEach((r,y)=>[...r].forEach((v,x)=>{if(v=="1")c.fillRect((x+4)*m,(y+4)*m,m,m)}))}
+function toonTelefoon(i){$("telaan").checked=i.aan;$("telvak").hidden=!i.beheer;$("telgeen").hidden=!i.aan||!!i.beheer;if(!i.beheer)return;tekenQR($("telqr"),i.qr);tekenQR($("gastqr"),i.gastqr);$("teladres").textContent=i.beheer;$("gastadres").textContent=i.gast;$("gastopen").checked=i.open;$("telkeus").hidden=i.adressen.length<2;$("telkeus").replaceChildren(...i.adressen.map(a=>{const o=document.createElement("option");o.value=o.textContent=a;o.selected=a==i.adres;return o}))}
+const telefoon=async d=>{try{toonTelefoon(await vraag("telefoon",d))}catch{$("telaan").checked=false}};$("telaan").onchange=e=>telefoon({aan:e.target.checked});$("gastopen").onchange=e=>telefoon({open:e.target.checked});$("telkeus").onchange=e=>telefoon({adres:e.target.value});$("telnieuw").onclick=()=>{if(confirm("Oude QR-codes werken dan niet meer. Doorgaan?"))telefoon({nieuw:true})};
+$("gastgroot").onclick=()=>{const c=$("gastposter"),q=$("gastqr");c.width=1000;c.height=1300;const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,1000,1300);g.fillStyle="#000";g.textAlign="center";g.font="bold 64px Segoe UI";g.fillText("Zet jouw tekst op de laser!",500,120,940);g.font="36px Segoe UI";g.fillText("Scan de code met je camera.",500,185,940);g.fillText("Je moet wel op de wifi zitten.",500,235,940);g.imageSmoothingEnabled=false;g.drawImage(q,60,290,880,880);$("gastdialoog").showModal()};
+$("gastbewaar").onclick=()=>$("gastposter").toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="Laser gasten QR.png";a.click()});
+let oudeBerichten="";function toonBerichten(l){const k=JSON.stringify(l);if(k==oudeBerichten)return;oudeBerichten=k;const nieuw=l.filter(m=>m.status=="nieuw").length;$("navavond").textContent=nieuw?`Avond (${nieuw})`:"Avond";
+  const knop=(t,f,h)=>{const b=document.createElement("button");b.textContent=t;if(h)b.className="hoofd";b.onclick=f;return b},doe=(id,actie)=>()=>vraag("bericht",{id,actie});$("berichten").replaceChildren(...[...l].reverse().slice(0,40).map(m=>{const d=document.createElement("div"),t=document.createElement("span"),u=document.createElement("small");d.className="avrij";t.textContent=m.tekst;t.style.flex=1;u.className="uitleg";u.textContent=`${m.naam?m.naam+", ":""}${{nieuw:"nieuw",goed:"wacht op zijn beurt",nu:"nu op de muur",getoond:"getoond"}[m.status]}`;d.append(t,u);if(m.status=="nieuw")d.append(knop("Goed",doe(m.id,"goed"),true));if(m.status=="getoond")d.append(knop("Nog een keer",doe(m.id,"goed")));if(m.status!="nu")d.append(knop("Weg",doe(m.id,"weg")));return d}));if(!l.length)$("berichten").textContent="Nog geen berichten."}
+async function openAvond(){tekenAvond();try{await haalInfo();toonTelefoon(await vraag("telefoon",{}))}catch{}}
+function begonAvond(){AV={...AV,...D.avond};AV.lijst=(AV.lijst||[]).filter(r=>r&&r.naam);$("avtussen").value=AV.tussen;$("avherhaal").checked=AV.herhaal;$("avberichten").checked=AV.berichten;try{const o=JSON.parse(sessionStorage.avond||"{}");if(o.loopt){AR=o;AR.gezien=false;AR.sinds=AR.fase=="show"?avNu():AR.sinds;AR.gestart=avNu()}}catch{}haalInfo().catch(()=>{})}
+
+/* ---- voorbeeldvideo ---- */
+/* Tekent een beeld zoals de laser het ongeveer laat bewegen. t: seconden sinds het begin van het blok. */
+const VK={rotate:6,hflip:7,vflip:8,hmove:9,vmove:10,wave:11,size:4,zoom:5},VM={draaien:{6:150},munt:{8:190},kantelen:{7:190},zoomen:{7:170,8:170},golven:{11:120}};
+function kanalenOp(s,t){if(s.soort=="figuren"){const tot=s.beelden.reduce((a,b)=>a+b[2],0);let u=t%tot,b=s.beelden[0];for(b of s.beelden){if(u<b[2])break;u-=b[2]}const k={};for(const n in b[3])if(VK[n])k[VK[n]]=b[3][n];return k}if(s.soort=="figuur")return s.draaien?{6:130+s.draaien*1.2}:{};if(s.soort=="tekst")return VM[s.beweging]||{};return s.kanalen||{}}
+function tekenBewegend(c,s,t,x,y,m){const k=kanalenOp(s,t),v=n=>k[n]>=128?(k[n]-128)/127:0,TAU=2*Math.PI;c.save();let r=0;if(k[6]>=128){const l=k[6]>=192,q=(k[6]-(l?192:128))/63;r=(l?-1:1)*t*(.3+q*4)}else if(k[6])r=-k[6]/128*TAU;let sx=1,sy=1,z=1;if(v(8))sx=Math.cos(t*TAU*(.1+v(8)*.8));if(v(7))sy=Math.cos(t*TAU*(.1+v(7)*.8));if(v(7)&&v(8)&&k[7]==k[8])sy=sx;
+  if(k[4]&&k[4]<=255)z=Math.max(.12,1-k[4]/235);if(k[5]>=100||v(5))z*=.75+.25*Math.cos(t*TAU*.8);else if(k[5])z*=k[5]<60?(t*.5)%1:1-(t*.5)%1;const dx=v(9)?Math.sin(t*TAU*(.05+v(9)*.3))*m*.35:0,dy=v(10)?Math.sin(t*TAU*(.05+v(10)*.3))*m*.35:0;c.translate(x+dx,y+dy);c.rotate(r);c.scale((Math.abs(sx)<.02?.02:sx)*z,(Math.abs(sy)<.02?.02:sy)*z);
+  const f=fotoVan(s);if(f?.ok&&f.strook){const w=f.i.width/6;c.drawImage(f.i,Math.floor(t*4)%6*w,0,w,f.i.height,-m/2,-m/2,m,m)}else if(s.soort=="effect"&&!f?.ok){const n=s.nummer,a=s.groep=="lijnen";for(let i=0;i<9;i++){const h=(n*47+i*40+t*50)%360;c.strokeStyle=`hsl(${h} 100% 60%)`;c.lineWidth=m/220;c.beginPath();if(a)for(let q=-20;q<=20;q++)c.lineTo(q/20*m/2,Math.sin(q/3+t*(2+n%4)+i*.5)*m*.12+(i-4)*m*.045);else{const o=(i/9)*TAU+t*(.4+n%5*.15);c.arc(Math.cos(o)*m*.32,Math.sin(o*(1+n%3))*m*.26,m/90,0,TAU)}c.stroke()}}else{if(s.soort=="scroll")c.translate(m*.6-(t*m*.35)%(m*1.6),0);teken(c,s,0,0,m)}c.restore()}
+let VP=null;const vpDoek=document.createElement("canvas"),vpGloed=document.createElement("canvas"),vpTot=()=>Math.max(duur(),audio?audio.duration:0);
+function vpTijd(){if(!VP)return 0;return VP.speelt?Math.min(vpTot(),avNu()-VP.nul):VP.t}
+function vpTeken(){if(!VP)return;const cv=$("vpbeeld"),B=cv.width,H=cv.height,c=cv.getContext("2d"),t=vpTijd(),b=blokOp(t);vpDoek.width=B;vpDoek.height=H;const q=vpDoek.getContext("2d");if(b)tekenBewegend(q,b,t-b.t,B/2,H/2,H*.86);const g=c.createRadialGradient(B/2,H/2,H*.1,B/2,H/2,H);g.addColorStop(0,"#10131a");g.addColorStop(1,"#040508");c.globalCompositeOperation="source-over";c.fillStyle=g;c.fillRect(0,0,B,H);c.globalCompositeOperation="lighter";vpGloed.width=B/4;vpGloed.height=H/4;const w=vpGloed.getContext("2d");w.filter="blur(3px) brightness(1.6)";w.drawImage(vpDoek,0,0,B/4,H/4);c.drawImage(vpGloed,0,0,B,H);c.drawImage(vpDoek,0,0);
+  if(VP.speelt&&t>=(VP.eind??vpTot())-.02)vpStop();$("vptijd").textContent=`${klokTekst(t,0)} / ${klokTekst(vpTot(),0)}`;if(document.activeElement!=$("vpbalk"))$("vpbalk").value=t/vpTot()*1000}
+function vpSpeel(t){maakCtx();stopGeluid();VP.speelt=true;const e=avNu()+.25+Math.max(0,vertraging());VP.nul=e-t;if(audio&&t<audio.duration)startGeluid(e,t);$("vpspeel").textContent="Pauze"}
+function vpStop(){const t=vpTijd();VP.speelt=false;VP.t=t>=vpTot()-.1?0:t;VP.eind=null;stopGeluid();$("vpspeel").textContent="Afspelen";if(VP.opname){const o=VP.opname;VP.opname=null;o.stop()}}
+$("vpknop").onclick=()=>{if(!S.b.length){meld("De show is nog leeg.");return}if(stand.loopt||luisterStart!=null){stopGeluid();if(stand.loopt)return meld("Er loopt al een show.",true)}VP={t:streep<vpTot()?streep:0,speelt:false,klok:elke(33,vpTeken)};$("vpstand").textContent="";$("vpdialoog").showModal();S.b.forEach(fotoVan);vpTeken()};
+$("vpdialoog").addEventListener("close",()=>{if(!VP)return;VP.weg=!!VP.opname;if(VP.speelt)vpStop();VP.klok();VP=null});$("vpspeel").onclick=()=>VP.speelt?vpStop():vpSpeel(VP.t);$("vpbalk").oninput=e=>{const t=e.target.value/1000*vpTot();if(VP.opname)return;VP.speelt?vpSpeel(t):VP.t=t};
+$("vpopslaan").onclick=()=>{if(VP.opname){vpStop();return}const kort=$("vpdeel").value=="30",van=kort?vpTijd():0,tot=kort?Math.min(vpTot(),van+30):vpTot(),c=maakCtx(),d=c.createMediaStreamDestination(),st=$("vpbeeld").captureStream(30),soort=["video/mp4;codecs=avc1.42E01F,mp4a.40.2","video/mp4;codecs=avc1.640028,mp4a.40.2","video/webm;codecs=vp9,opus","video/webm"].find(x=>MediaRecorder.isTypeSupported(x)),eigen=VP;bus.connect(d);d.stream.getAudioTracks().forEach(t=>st.addTrack(t));
+  const o=new MediaRecorder(st,{mimeType:soort,videoBitsPerSecond:5e6,audioBitsPerSecond:192e3}),l=[];o.ondataavailable=e=>e.data.size&&l.push(e.data);o.onstop=()=>{try{bus.disconnect(d)}catch{}$("vpopslaan").textContent="Video opslaan";if(eigen.weg)return;const b=new Blob(l,{type:soort.split(";")[0]}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=`${(S.naam||"Show").replace(/[^\p{L}\p{N} ._-]/gu,"")}.${soort.includes("mp4")?"mp4":"webm"}`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),6e4);$("vpstand").textContent=`${a.download} staat bij je downloads (${(b.size/1e6).toFixed(1)} MB).`};
+  if(VP.speelt)vpStop();vpSpeel(van);VP.eind=tot;VP.opname=o;o.start(1000);$("vpopslaan").textContent="Stop de opname";$("vpstand").textContent="Opnemen duurt net zo lang als het filmpje. Laat dit venster open."};
 
 /* ---- live muziek: geluid van de computer of de microfoon stuurt de laser ---- */
 /* Bas = pulseren op de maat, midden = draaisnelheid, hoog = kleur. Het venster luistert 50 keer per seconde; de laser krijgt op de tel een nieuw rondje beelden en herhaalt dat zelf. */
@@ -5305,7 +5932,7 @@ function tekenLive(){const cv=$("lmbeeld");if(tab!="livemuziek"||!cv.clientWidth
   const op=m?((Date.now()/1000-m.nul-lmLaat(m)+60)*m.bpm/60)%1:1;$("lmtel").style.background=m&&m.zeker>.2&&op<.2?KLEUR.groen:"#444";$("lmbpm").textContent=m?Date.now()-m.stil>1500?"Stil":m.zeker>.2?`${m.bpm.toFixed(0)} BPM`:"Maat zoeken...":"";}
 
 /* ---- toetsen ---- */
-addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!["range","checkbox"].includes(e.target.type);if(e.ctrlKey&&e.key.toLowerCase()=="s"){e.preventDefault();if(tab=="show"&&!document.querySelector("dialog[open]")&&!e.repeat)slaOp(e.shiftKey?null:S.naam);return}if($("tekortdialoog").open||$("nuldialoog").open||$("showdialog").open||$("muziekdialoog").open||$("speakerdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}return}if($("naamdialoog").open)return;if($("songdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}if(tikregels){if(e.key==" "||e.key=="Enter"){if(!e.repeat)tikRegel();e.preventDefault()}else if(e.key=="Backspace"){tikTerug();e.preventDefault()}}return}if($("camdialoog").open){if(e.key=="Escape"){camloopt=false;vraag("uit")}return}
+addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!["range","checkbox"].includes(e.target.type);if(e.ctrlKey&&e.key.toLowerCase()=="s"){e.preventDefault();if(tab=="show"&&!document.querySelector("dialog[open]")&&!e.repeat)slaOp(e.shiftKey?null:S.naam);return}if($("tekortdialoog").open||$("nuldialoog").open||$("showdialog").open||$("muziekdialoog").open||$("speakerdialoog").open||$("vpdialoog").open||$("gastdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}return}if($("naamdialoog").open)return;if($("songdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}if(tikregels){if(e.key==" "||e.key=="Enter"){if(!e.repeat)tikRegel();e.preventDefault()}else if(e.key=="Backspace"){tikTerug();e.preventDefault()}}return}if($("camdialoog").open){if(e.key=="Escape"){camloopt=false;vraag("uit")}return}
   if(e.key=="Escape"){stopGeluid();vraag("uit");e.preventDefault();return}
   if(tab=="tekst"&&e.ctrlKey&&e.key=="Enter"){toonTekst(false);return}if(typt)return;if(e.target.type=="range"&&e.key.startsWith("Arrow"))return;
   if(meting)return;if(e.ctrlKey&&e.key.toLowerCase()=="z"){if(tab=="tekenen")e.shiftKey?volgende():vorige();if(tab=="show")herstelShow(e.shiftKey);e.preventDefault();return}if(e.ctrlKey&&tab=="show"&&!e.altKey){const f={x:knipUit,c:kopieer,v:()=>plak(),d:dupliceer,y:()=>herstelShow(true),a:()=>{gekozen=new Set(S.b);toonBlok()}}[e.key.toLowerCase()];if(f){f();e.preventDefault()}return}if(e.ctrlKey&&tab=="tekenen"&&/^[yd]$/i.test(e.key)){e.key.toLowerCase()=="y"?volgende():dubbel();e.preventDefault();return}if(e.ctrlKey||e.altKey||e.metaKey)return;
@@ -5319,17 +5946,17 @@ addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.tar
   if(tab=="show"){if(e.key==" "){lopend()!=null?$("stop").click():speel();e.preventDefault()}if((e.key=="Delete"||e.key=="Backspace")&&gekozen.size){wisBlokken();e.preventDefault()}else if((e.key=="Delete"||e.key=="Backspace")&&strook){strookWeg(strook);e.preventDefault()}if(e.key=="ArrowLeft"||e.key=="ArrowRight"){zetStreep(streep+(e.key=="ArrowLeft"?-1:1)*(e.shiftKey?5:1));zorgZichtbaar(streep);e.preventDefault()}}});
 
 /* ---- stand volgen ---- */
-let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const bij=startNr,r=await fetch("/stand?v=@@VENSTER@@",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;if(bij!=startNr){setTimeout(volg,50);return} /* dit antwoord is van voor de start */const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
+let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const bij=startNr,r=await fetch("/stand?v=@@VENSTER@@",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;if(bij!=startNr){straks(50,volg);return} /* dit antwoord is van voor de start */const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);toonBerichten(n.berichten||[]);(n.opdrachten||[]).forEach(telefoonDoet);avTik();$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
     if(n.formaat&&Date.now()>formaatVast)toonFormaat(n.formaat);
     const w=n.show&&n.show.begin-Date.now()/1000;$("klaartekst").textContent=w>10?`Begint over ${w>3600?Math.floor(w/3600)+" uur en ":""}${Math.floor(w%3600/60)} min ${Math.floor(w%60)} sec.`:""}
-  catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}setTimeout(volg,300)}
+  catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}straks(300,volg)}
 let vorig=null;function lus(){tekenLive();const t=lopend();if(t!=null&&tab=="show"){const x=t*zoom;if(!sleep&&(x<vakel.scrollLeft||x>vakel.scrollLeft+vakel.clientWidth-40))vakel.scrollLeft=x-60;tekenLijn();tekenVoorbeeld()}else if(vorig!=null&&tab=="show"){tekenLijn();tekenVoorbeeld()}vorig=t;
   const f=((Date.now()/1000-maatnul)*(+$("bpm").value||120)/60)%1;$("maatlamp").style.background=f<.2?KLEUR.groen:"#444";requestAnimationFrame(lus)}
 document.addEventListener("change",e=>{if(e.target.type=="range"||e.target.type=="checkbox")e.target.blur()});
 addEventListener("resize",()=>{tekenVlak();tekenPad();maakLengte();hertekenStraks()});
 (async()=>{D=await vraag("start");taal(D.taal,false);S=D.show;S.b=uitStappen(S.stappen);L=D.live;kleurknoppen($("livekleur"),["eigen",...D.kleuren],L.kleur,k=>{L.kleur=k;liveAnders()});kleurknoppen($("tekstkleur"),[...D.kleuren,"regenboog"],"geel",()=>{for(const k in kaarten)delete kaarten[k].kleur;tekstAnders()});kleurknoppen($("penkleur"),D.kleuren,"groen",k=>{if(vw[kies]){onthoud();vw[kies].forEach(l=>l[0]=KNR[k]);tekenVlak()}if(pal=="lucide")vulPalet()});
   kleurknoppen($("kaartkleur"),D.kleuren,"geel",k=>kaartAnders({kleur:k}));for(const i of["tekstbeweging","tekenbeweging","kaartbeweging","blokbeweging"])$(i).replaceChildren(...D.bewegingen.map(n=>{const o=document.createElement("option");o.value=n;o.textContent=n;return o}));
-  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();ga("instellen");controleStraks();haalLucide().catch(()=>{});volg();await haalMuziek();lus()})();
+  $("overgangtest").onclick=()=>{stopGeluid();vraag("overgangtest")};const og=n=>$("overgang").replaceChildren(...[1,2,3].map(i=>{const b=document.createElement("button");b.textContent=i;b.classList.toggle("aan",i==n);b.onclick=async()=>{await vraag("overgang",{manier:i});og(i);meld(`Vanaf nu gebruikt het programma manier ${i}.`)};return b}));og(D.overgang);kleurknoppen($("songkleur"),D.kleuren,"wit");kleurknoppen($("blokkleur"),D.kleuren,null,k=>{const vast=[...gekozen].filter(b=>b.beelden).length;wijzig(()=>gekozen.forEach(b=>kleurBlok(b,k)));if(vast&&!(k in FK))meld("Ingebouwde figuren kennen alleen wit, rood, groen, blauw en paars.")});zetLive();vulLive();vulPalet();toonRij();vulShows();tekstAnders();toonBlok();ga("instellen");controleStraks();haalLucide().catch(()=>{});begonAvond();volg();await haalMuziek();lus()})();
 </script></body></html>
 '''
 
