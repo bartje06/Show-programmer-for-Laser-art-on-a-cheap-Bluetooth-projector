@@ -12,6 +12,7 @@ import base64
 import ctypes
 import datetime as dt
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -2118,6 +2119,7 @@ class Laser(threading.Thread):
 SHOW_DIR = ROOT / "shows_eigen"
 NAMES = ROOT / "eigen_namen.json"
 LANGUAGE_FILE = ROOT / "eigen_taal.json"
+WINDOW_FILE = ROOT / "eigen_venster.json"      # welk programma nu draait, zodat een tweede start dat venster opent
 EXIT_FILE = ROOT / "eigen_overgang4.json"
 PHOTOS = ROOT / "eigen_fotos"
 THUMBS = ROOT / "thumbs"
@@ -2419,6 +2421,7 @@ class Control:
         self.last_seen = time.monotonic()
         self.closing = None
         self.window = 0
+        self.token, self.free_port = None, lambda: None
         self.done = threading.Event()
         self.pages = make_pages()
 
@@ -2778,7 +2781,7 @@ class Control:
                 "laser": {"naam": self.laser.name, "adres": self.laser.connected_to, "gevonden": self.laser.found,
                           "ooit": self.laser.ever},
                 "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
-                "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical}
+                "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical, "sluit": self.closing is not None}
 
     # afsluiten
     def do_dicht(self, data):
@@ -2799,7 +2802,12 @@ class Control:
             now = time.monotonic()
             if self.closing is not None and now >= self.closing:
                 self.laser.close()
-                self.done.wait(25)
+                self.free_port()                        # een nieuwe start hoeft hier niet op te wachten
+                until = time.monotonic() + 25
+                while time.monotonic() < until and not self.done.wait(0.25):
+                    if self.token and read_json(WINDOW_FILE, {}).get("sleutel", self.token) != self.token:
+                        write_log("   een nieuw venster neemt het over")
+                        break
                 return
             gone = now - self.last_seen > 150
             if gone and not warned and self.laser.is_on and not self.laser.in_show:
@@ -2913,6 +2921,33 @@ def open_window(url):
     webbrowser.open(url)
 
 
+def tell(text):
+    """Een melding die je ook ziet als het programma zonder zwart venster start."""
+    write_log(f"-- {text}")
+    if sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(None, text, "Laser Control", 0x40040)
+    elif sys.stderr:
+        print(text, file=sys.stderr)
+
+
+def running_window(port):
+    """Adres van het programma dat al draait, of None als dat er niet is of net aan het afsluiten is."""
+    other = read_json(WINDOW_FILE, {})
+    if other.get("poort") != port or not other.get("sleutel"):
+        return None
+    try:
+        link = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        link.request("GET", "/stand", headers={"X-Sleutel": other["sleutel"]})
+        reply = link.getresponse()
+        state = json.loads(reply.read())
+        link.close()
+        if reply.status == 200 and not state.get("sluit"):
+            return f"http://127.0.0.1:{port}/?s={other['sleutel']}"
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--address", default=None, help="bluetooth-adres; zonder dit wordt de laser gezocht")
@@ -2921,10 +2956,37 @@ def main():
     args = parser.parse_args()
     token = secrets.token_urlsafe(16)
     control = Control(args.address)
+    control.token = token
+    server, until = None, time.monotonic() + 30
+    while server is None:
+        try:
+            server = Server(("127.0.0.1", args.poort), make_handler(control, token))
+        except OSError:
+            url = running_window(args.poort)
+            if url:
+                write_log("-- draaide al: venster opnieuw geopend")
+                if not args.geen_venster:
+                    open_window(url)
+                return
+            if time.monotonic() > until:
+                tell("Laser Control is still running in the background. Wait a minute, or restart your computer.\n\n"
+                     "De laserbediening draait nog op de achtergrond. Wacht een minuut, of start je computer opnieuw.")
+                return
+            try:
+                write_json(WINDOW_FILE, {"poort": args.poort, "sleutel": ""})    # het vorige programma mag nu weg
+            except OSError:
+                pass
+            time.sleep(0.4)
     try:
-        server = Server(("127.0.0.1", args.poort), make_handler(control, token))
+        write_json(WINDOW_FILE, {"poort": args.poort, "sleutel": token})
     except OSError:
-        sys.exit("De laserbediening draait al. Sluit eerst het andere venster (even wachten kan helpen).")
+        control.token = None
+    write_log("-- programma gestart")
+
+    def free_port():
+        server.shutdown()
+        server.server_close()
+    control.free_port = free_port
     threading.Thread(target=server.serve_forever, daemon=True).start()
     control.laser.start()
     control.laser.show("verbinding", [])
@@ -2938,7 +3000,8 @@ def main():
     except KeyboardInterrupt:
         control.laser.close()
         control.done.wait(25)
-    server.shutdown()
+        free_port()
+    write_log("-- programma gestopt")
 
 
 # ---------------------------------------------------------------- scrolltekst
@@ -3311,7 +3374,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
 <p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 36 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 37 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -5141,4 +5204,8 @@ addEventListener("resize",()=>{tekenVlak();tekenPad();maakLengte();hertekenStrak
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        tell(f"Laser Control could not start / kon niet starten:\n\n{type(error).__name__}: {error}")
+        raise
