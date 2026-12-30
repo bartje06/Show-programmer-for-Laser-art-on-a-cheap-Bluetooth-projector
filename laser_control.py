@@ -12,6 +12,7 @@ import base64
 import ctypes
 import datetime as dt
 import hashlib
+import io
 import json
 import math
 import os
@@ -24,6 +25,7 @@ import threading
 import time
 import unicodedata
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from functools import lru_cache
 from itertools import combinations
@@ -31,7 +33,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from bleak import BleakScanner
-from bleak.exc import BleakError
+from bleak.exc import BleakDeviceNotFoundError, BleakError
 
 from lightelf import art, show
 from lightelf.calibration import settings_with
@@ -39,7 +41,7 @@ from lightelf.client import LaserClient
 from lightelf.hershey import load_font, render_text_segments
 from lightelf.native import EFFECTS_PER_FAMILY, effect_commands
 from lightelf.program import GROUP_COUNTS, MAX_SCENES, Scene, addressable, enter_command, scenes_command
-from lightelf.protocol import mode_command, parse_device_state, power_command
+from lightelf.protocol import mode_command, parse_device_state, power_command, query_command
 from shows import choreo, icons
 
 DEVICE_NAME = "TD5322A"  # begin van de bluetooth-naam van de laser
@@ -1382,6 +1384,27 @@ def live_cue(step, live, at=0, room=5.0):
     return cue
 
 
+def music_scenes(feed):
+    """Een rondje van een tel: bas = grootte, midden = draaisnelheid, hoog = kleur."""
+    beat = 60 / feed["bpm"]
+    count = max(3, min(7, round(beat / 0.1)))
+    seconds = max(0.1, round(beat / count, 1))
+    group, picture = feed["figuur"]
+    bass, mids, treble = feed["bas"], feed["midden"], feed["hoog"]
+    small = 200 * (1 - feed["grootte"] / 100)
+    depth = (25 + 95 * bass) if bass > 0.05 else 0
+    channels = {"rotate": (194 if feed["linksom"] else 130) + round(58 * mids)}
+    if treble > 0.6:
+        channels.update(color=OWN, flow=130 + round(110 * treble))
+    else:
+        tints = [48, 32, 64, 0, 16]                     # blauw, paars, groen, wit, rood
+        channels["color"] = OWN if treble > 0.45 else tints[feed["kleur"] % (2 if treble < 0.2 else 5)]
+    if feed["golf"]:
+        channels["wave"] = 130 + round(30 * bass)
+    return [Scene(group, picture, seconds, {**channels, "size": min(215, round(small + depth * (i / (count - 1)) ** 0.6))})
+            for i in range(count)]
+
+
 def cue_commands(cue):
     if cue.kind in (show.FRAME, show.BLACKOUT):
         show.encode(cue)
@@ -1510,6 +1533,11 @@ class Laser(threading.Thread):
         self.drawn = True          # kan er een zichtbare tekening in het geheugen van de laser staan?
         self.confirm = 0           # na een animatie nog een keer de tekenstand kiezen
         self.clean = False         # staat de laser klaar met een leeg beeld?
+        self.rssi = None           # signaalsterkte in dBm, gemeten vlak voor het verbinden
+        self.pace = []             # hoeveel trager dan normaal de laatste opdrachten gingen
+        self.musical = False       # draait de live muziekstand?
+        self.missed = 0            # vragen waarop de laser niet antwoordde
+        self.pinged = 0
         self.mode = None           # stand waarin wij de laser het laatst zetten
 
     # Vanuit het venster:
@@ -1576,8 +1604,62 @@ class Laser(threading.Thread):
         self.report("Verbinden...", "bezig")
         await self.connect_to(lasers[0])
 
+    async def sight(self, address):
+        """Zoekt de laser op en onthoudt hoe sterk hij binnenkomt. Dat kan alleen voor het verbinden."""
+        seen = {}
+
+        def match(device, advert):
+            if device.address.lower() != address.lower():
+                return False
+            seen["rssi"] = advert.rssi
+            return True
+        device = await BleakScanner.find_device_by_filter(match, timeout=20)
+        if device is None:
+            raise BleakDeviceNotFoundError(address, f"Device with address {address} was not found.")
+        return device, seen["rssi"]
+
+    def signal(self):
+        """Bereik van 0 (geen verbinding) tot 5. Sterkte bij het verbinden, minder als opdrachten nu traag aankomen."""
+        if self.client is None or self.lost:
+            return {"niveau": 0, "dbm": None, "traag": False}
+        level = 4 if self.rssi is None else next((n for n, edge in ((5, -62), (4, -70), (3, -78), (2, -86)) if self.rssi >= edge), 1)
+        late = sorted(self.pace)[len(self.pace) // 2] if len(self.pace) >= 3 else 1
+        level -= 0 if late < 1.2 else 1 if late < 1.45 else 2
+        return {"niveau": 1 if self.missed else max(1, level), "dbm": self.rssi, "traag": late >= 1.2 or self.missed > 0}
+
+    async def ping(self):
+        """Even vragen of de laser er nog is. Alleen als er niets beweegt en er niets te doen is."""
+        client, self.pinged = self.client, time.monotonic()
+        try:
+            client._chunks.clear()
+            client._done.clear()
+            await self.plain(query_command([random.randrange(256) for _ in range(4)]))
+            until = time.monotonic() + 1.5
+            while not client._done.is_set():
+                if self.replaced() or self.lost:
+                    return
+                if time.monotonic() > until:
+                    self.missed += 1
+                    return
+                await asyncio.sleep(0.02)
+            self.missed = 0
+        except AttributeError:
+            return
+
+    async def measure_job(self):
+        """Verbreekt de verbinding en maakt hem opnieuw: alleen dan is de signaalsterkte te meten."""
+        if self.client and not self.lost:
+            await self.client.send(OFF)
+            self.is_on = False
+        await self.disconnect()
+        await asyncio.sleep(1)
+        self.report("Bereik meten...", "bezig")
+        await self.connect()
+        self.report("Verbonden", "uit")
+
     async def connect_to(self, target):
-        client = LaserClient(target["adres"], on_disconnect=self.on_lost)
+        device, rssi = await self.sight(target["adres"]) if sys.platform == "win32" else (None, target.get("sterkte"))
+        client = LaserClient(target["adres"], device=device, on_disconnect=self.on_lost)
         self.lost = False
         try:
             await client.__aenter__()
@@ -1594,14 +1676,20 @@ class Laser(threading.Thread):
             except Exception:
                 pass
             raise
-        write_log(f"verbonden met {target['adres']}")
-        plain_send = client.send
+        write_log(f"verbonden met {target['adres']}, signaal {rssi} dBm")
+        plain_send = self.plain = client.send
 
         async def logged_send(command):
             started = time.monotonic()
+            begin = max(started, getattr(client, "_last_send_end", 0) + show.COMMAND_GAP_SECONDS)
             await plain_send(command)
+            usual = show.command_seconds(command) * client.write_delay / 0.03
+            if usual > 0.12:                            # korte opdrachten zeggen niets
+                self.pace = [*self.pace[-6:], (time.monotonic() - begin) / usual]
             write_log(f"{describe(command)} ({time.monotonic() - started:.2f} s)")
         client.send = logged_send
+        client.write_delay = getattr(client, "write_delay", 0.03)
+        self.rssi, self.pace, self.missed, self.pinged = rssi, [], 0, time.monotonic()
         self.client, self.is_on, self.ever = client, reply.device_on, True
         self.clean = False
         self.drawn = True                               # onbekend wat er nog in staat van een vorige keer
@@ -1785,6 +1873,50 @@ class Laser(threading.Thread):
             for command in commands:
                 await self.transmit(command)
             self.report(f"Op de maat ({beat['bpm']:.0f} BPM): {cue.label}", "aan")
+
+    async def music(self, feed):
+        self.musical = True
+        try:
+            await self.follow(feed)
+        finally:
+            self.musical = False
+
+    async def follow(self, feed):
+        """Figuren die meebewegen met geluid. Het venster vult feed; wij sturen op de tel steeds een nieuw rondje beelden.
+
+        De laser herhaalt dat rondje zelf, dus hij pulseert door terwijl er niets over bluetooth gaat.
+        """
+        count = 0
+        while not self.replaced():
+            if time.monotonic() - feed["op"] > 60 and self.client is None:
+                return
+            try:
+                await self.connect()
+                if not self.is_on:
+                    await self.transmit(ON)
+                if time.monotonic() - feed["op"] > 5:
+                    self.report("Geen geluid meer van het venster.", "bezig")
+                    await self.execute("Uit", None)
+                    return
+                lead = show.command_seconds(scenes_command(music_scenes(feed)))
+                beat = 60 / feed["bpm"]
+                enter = feed["zeker"] or count % 12 == 0
+                earliest = time.monotonic() + show.COMMAND_GAP_SECONDS + lead
+                until = feed["nul"] + math.ceil((earliest - feed["nul"]) / beat) * beat - lead
+                if not await self.pause(until):
+                    return
+                await self.transmit(scenes_command(music_scenes(feed)))
+                if enter or self.mode != 7:
+                    if self.replaced():
+                        return
+                    await self.transmit(enter_command())
+                count += 1
+                self.report(f"Live muziek: {feed['naam']}", "aan")
+            except Exception as error:
+                await self.disconnect()
+                count = 0
+                self.report(f"Verbinding hapert ({type(error).__name__}), opnieuw proberen...", "fout")
+                await asyncio.sleep(1.5)
 
     async def pause(self, until):
         """Wacht tot een moment op time.monotonic(). False als er een nieuwe opdracht is."""
@@ -1976,6 +2108,8 @@ class Laser(threading.Thread):
             else:
                 if self.want_size is not None and self.client:
                     await self.resize_if_asked()
+                elif self.client and self.mode not in EFFECT_MODES and time.monotonic() - self.pinged > 12:
+                    await self.ping()
                 await asyncio.sleep(0.05)
 
 
@@ -2175,6 +2309,97 @@ def cut_show(steps, start):
 
 # ---------------------------------------------------------------- server voor het venster
 
+MUSIC_KINDS = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus", ".mp4", ".weba", ".webm"}
+MAX_BUNDLE = 1_500_000_000
+
+
+def store_music(name, body):
+    """Bewaart muziek. Een ander nummer met dezelfde naam krijgt een volgnummer; geeft de gebruikte naam."""
+    folder = SHOW_DIR / "muziek"
+    folder.mkdir(parents=True, exist_ok=True)
+    path, nr = folder / name, 2
+    while path.is_file() and (path.stat().st_size != len(body) or path.read_bytes() != body):
+        path = folder / f"{Path(name).stem[:68]} ({nr}){Path(name).suffix}"
+        nr += 1
+    if not path.is_file():
+        temporary = path.with_name(path.name + ".tijdelijk")
+        temporary.write_bytes(body)
+        temporary.replace(path)
+    return path.name
+
+
+def music_files(music):
+    """De bestanden die een show echt gebruikt."""
+    songs = (music or {}).get("nummers") or []
+    loose = [s.get("bestand") for s in songs]
+    names = loose if songs and all(loose) else [*filter(None, loose), (music or {}).get("naam")]
+    return list(dict.fromkeys(safe_name(n) for n in names if n))
+
+
+def pack_show(data):
+    """Show en muziek in een bestand (een gewone zip)."""
+    steps, music = check_steps(data["stappen"]), data.get("muziek")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        bundle.writestr("show.json", json.dumps({"soort": "lasershow", "versie": 1, "naam": str(data.get("naam") or "Show"),
+                                                 "stappen": steps, "muziek": music}), zipfile.ZIP_DEFLATED)
+        for name in music_files(music):
+            path = SHOW_DIR / "muziek" / name
+            if not path.is_file():
+                raise ValueError(f"De muziek {name} is niet gevonden. Kies het nummer eerst opnieuw.")
+            bundle.write(path, f"muziek/{name}", zipfile.ZIP_DEFLATED if path.suffix.lower() == ".wav" else zipfile.ZIP_STORED,
+                         compresslevel=1)
+    return buffer.getvalue()
+
+
+def unpack_show(body, filename):
+    """Pakt een showbestand uit. Alles wordt eerst gecontroleerd; pas daarna komt er iets op de schijf."""
+    wrong = ValueError("Dit is geen showbestand, of het is beschadigd.")
+    try:
+        with zipfile.ZipFile(io.BytesIO(body)) as bundle:
+            parts = {i.filename: i for i in bundle.infolist() if not i.is_dir()}
+            if "show.json" not in parts or parts["show.json"].file_size > 60_000_000:
+                raise wrong
+            if sum(i.file_size for i in parts.values()) > MAX_BUNDLE:
+                raise ValueError("Dit showbestand is te groot.")
+            data = json.loads(bundle.read("show.json"))
+            if not isinstance(data, dict) or data.get("soort") != "lasershow":
+                raise wrong
+            steps, music = check_steps(data["stappen"]), data.get("muziek")
+            files = {}
+            if music:
+                numbers = ("t", "bpm", "eerste", "duur", "van", "knip", "heel", "in", "uit", "db", "spoor", "vroeg")
+                for song in [music, *(music.get("nummers") or [])]:
+                    for key in numbers:
+                        if song.get(key) is not None:
+                            song[key] = float(song[key])
+                            if not math.isfinite(song[key]):
+                                raise wrong
+                    if song.get("spoor") is not None:
+                        song["spoor"] = 1 if song["spoor"] else 0
+                    song["naam"] = str(song["naam"])[:200]
+                for name in music_files(music):
+                    if Path(name).suffix.lower() not in MUSIC_KINDS or f"muziek/{name}" not in parts:
+                        raise ValueError(f"De muziek {name} ontbreekt in dit bestand.")
+                    files[name] = bundle.read(f"muziek/{name}")
+    except (zipfile.BadZipFile, KeyError, TypeError, AttributeError, NotImplementedError, RuntimeError, UnicodeDecodeError,
+            json.JSONDecodeError) as error:
+        raise wrong from error
+    renamed = {name: store_music(name, content) for name, content in files.items()}
+    if music:
+        for song in [music, *(music.get("nummers") or [])]:
+            if song.get("bestand"):
+                song["bestand"] = renamed[safe_name(song["bestand"])]
+        if music.get("naam") and safe_name(music["naam"]) in renamed:
+            music["naam"] = renamed[safe_name(music["naam"])]
+    base = safe_name(data.get("naam") or Path(filename).stem)[:70]
+    name, nr = base, 2
+    while (SHOW_DIR / f"{name}.json").exists() or name in SHOWS:
+        name, nr = f"{base} ({nr})", nr + 1
+    write_json(SHOW_DIR / f"{name}.json", {"stappen": steps, "muziek": music})
+    return name
+
+
 class Control:
     """Alles wat het venster kan vragen. Elke methode do_... hoort bij een opdracht."""
 
@@ -2186,6 +2411,7 @@ class Control:
         self.via_computer = False
         self.presets = [{"naam": name, "stappen": steps} for name, steps in preset_steps().items()]
         self.beat = {"bpm": 120.0, "nul": time.monotonic(), "tellen": 8, "willekeurig": True}
+        self.music = {"op": 0.0}
         self.running = None          # {"nul", "basis"} van de lopende show, voor de streep op de tijdlijn
         saved = read_json(EXIT_FILE, {}).get("manier")
         if saved in EXIT_WAYS:
@@ -2454,6 +2680,29 @@ class Control:
         self.running = None
         self.laser.show("op de maat", lambda laser: laser.auto(steps, self.live, self.beat))
 
+    def do_muziek_beeld(self, data):
+        """Wat het venster nu hoort. Komt een paar keer per seconde binnen."""
+        def part(name):
+            value = float(data.get(name) or 0)
+            return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
+        group, picture = data["figuur"]
+        if group not in ("lines", "arcs", "bright_dots") or not addressable(group, int(picture)):
+            raise ValueError("Dit figuur kan niet meebewegen.")
+        self.music.update(bas=part("bas"), midden=part("midden"), hoog=part("hoog"), figuur=(group, int(picture)),
+                          naam=str(data.get("naam", ""))[:60], bpm=max(60, min(180, float(data["bpm"]))),
+                          nul=time.monotonic() + float(data["nul"]) - time.time(), kleur=int(data.get("kleur", 0)),
+                          grootte=max(20, min(100, float(data.get("grootte", 100)))), zeker=bool(data.get("zeker", True)),
+                          linksom=bool(data.get("linksom")), golf=bool(data.get("golf")), op=time.monotonic())
+
+    def do_muziek_modus(self, data):
+        self.do_muziek_beeld(data)
+        self.running = None
+        self.laser.show("live muziek", lambda laser: laser.music(self.music))
+
+    def do_meet_bereik(self, _):
+        self.running = None
+        self.laser.show("bereik", lambda laser: laser.measure_job())
+
     def do_formaat(self, data):
         """Werkt meteen, ook tijdens een show."""
         self.laser.want_size = max(10, min(100, int(data["formaat"])))
@@ -2529,7 +2778,7 @@ class Control:
                 "laser": {"naam": self.laser.name, "adres": self.laser.connected_to, "gevonden": self.laser.found,
                           "ooit": self.laser.ever},
                 "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
-                "bpm": self.beat["bpm"]}
+                "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical}
 
     # afsluiten
     def do_dicht(self, data):
@@ -2616,7 +2865,7 @@ def make_handler(control, token):
         def do_POST(self):
             url = urlsplit(self.path)
             size = int(self.headers.get("Content-Length") or 0)
-            if not self.allowed(parse_qs(url.query)) or size > 700_000_000:
+            if not self.allowed(parse_qs(url.query)) or size > MAX_BUNDLE:
                 self.close_connection = True
                 return self.reply({"fout": "geen toegang"}, status=403)
             body = self.rfile.read(size)
@@ -2624,16 +2873,16 @@ def make_handler(control, token):
             try:
                 if url.path.startswith("/muziek/"):
                     name = safe_name(unquote(url.path[8:]))
-                    (SHOW_DIR / "muziek").mkdir(parents=True, exist_ok=True)
-                    path, nr = SHOW_DIR / "muziek" / name, 2
-                    while path.is_file() and (path.stat().st_size != len(body) or path.read_bytes() != body):
-                        path = SHOW_DIR / "muziek" / f"{Path(name).stem[:68]} ({nr}){Path(name).suffix}"  # ander nummer, zelfde naam
-                        nr += 1
-                    if not path.is_file():
-                        path.write_bytes(body)
-                    name = path.name
+                    name = store_music(name, body)
                     return self.reply({"naam": name})
+                if url.path.startswith("/importeer/"):
+                    name = unpack_show(body, unquote(url.path[11:]))
+                    return self.reply({"naam": name, "shows": control.show_names()})
                 data = json.loads(body or b"{}")
+                if url.path == "/exporteer":
+                    if not data.get("stappen"):
+                        data = {**control.do_open(data), "naam": data["naam"]}
+                    return self.reply(pack_show(data), "application/octet-stream")
                 action = getattr(control, "do_" + url.path.strip("/"), None)
                 if action is None:
                     return self.reply({"fout": "onbekende opdracht"}, status=404)
@@ -2999,12 +3248,14 @@ section{display:none;height:100%}section.aan{display:flex;flex-direction:column;
 dialog{background:var(--vlak);color:var(--tekst);border:1px solid var(--rand);border-radius:14px;max-width:900px;padding:20px}dialog::backdrop{background:#000a}
 #galerij{display:grid;grid-template-columns:repeat(10,1fr);gap:6px;max-height:46vh;overflow:auto}#galerij img{width:100%;border-radius:6px;cursor:pointer;border:2px solid transparent}#galerij img.aan{border-color:var(--groen)}
 #menu{position:fixed;background:var(--vlak2);border:1px solid var(--rand);border-radius:10px;padding:5px;display:none;z-index:8;flex-direction:column}#menu button{border:0;text-align:left}
+.kaal{background:none;border:0;padding:2px;line-height:0;flex:none}.bereik rect,.bereik circle{fill:#3b4656}.bereik .vol{fill:var(--tekst)}.bereik.zwak .vol{fill:var(--rood)}#biebpaginas{position:sticky;top:-14px;z-index:2;background:var(--vlak);margin:0 -14px 4px;padding:8px 14px 10px;border-bottom:1px solid var(--rand)}
+.lm{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:14px;flex:1;min-height:0}#lmbeeld{width:100%;height:100%;min-height:240px;background:#000;border:1px solid var(--rand);border-radius:12px;display:block}.meter{height:12px;background:#0c0f13;border-radius:6px;overflow:hidden;margin:4px 0 6px}.meter i{display:block;height:100%;transform-origin:left;transform:scaleX(0)}#lmraster{grid-template-columns:repeat(auto-fill,minmax(66px,1fr))}#lmtel{width:16px;height:16px;border-radius:50%;background:#444;display:inline-block}
 .waarschuwing{border-color:#8a6a1c;background:#2a2412}
 @media(max-width:1250px){.onder{grid-template-columns:280px minmax(0,1fr)}.tekenen{grid-template-columns:auto minmax(0,1fr) 270px}.twee{grid-template-columns:minmax(0,1fr) 260px}}
 </style></head><body>
-<header><h1>Laserbediening</h1><div id="stand"><i id="lampje"></i><span id="standtekst" role="status">Starten...</span><button id="laserknop">Zoek laser</button></div>
+<header><h1>Laserbediening</h1><div id="stand"><button id="bereik" class="kaal"></button><i id="lampje"></i><span id="standtekst" role="status">Starten...</span><button id="laserknop">Zoek laser</button></div>
 <span id="talen"><button data-t="en" title="English"><svg viewBox="0 0 60 30" width="30" height="20" preserveAspectRatio="none" aria-hidden="true"><path fill="#012169" d="M0 0h60v30H0z"/><path stroke="#fff" stroke-width="6" d="M0 0l60 30M60 0L0 30"/><path stroke="#C8102E" stroke-width="2.4" d="M0 0l60 30M60 0L0 30"/><path stroke="#fff" stroke-width="10" d="M30 0v30M0 15h60"/><path stroke="#C8102E" stroke-width="6" d="M30 0v30M0 15h60"/></svg></button><button data-t="nl" title="Nederlands"><svg viewBox="0 0 3 2" width="30" height="20" aria-hidden="true"><path fill="#AE1C28" d="M0 0h3v.67H0z"/><path fill="#fff" d="M0 .667h3v.667H0z"/><path fill="#21468B" d="M0 1.333h3V2H0z"/></svg></button></span><button id="donker" title="Beeld weg, laser blijft klaar staan (Backspace)">Even donker</button><button id="schermvullend" title="F11">Schermvullend</button><button id="uit">LASER UIT (Esc)</button></header>
-<nav id="nav"><button data-s="live">Live</button><button data-s="tekst">Tekst</button><button data-s="tekenen">Tekenen</button><button data-s="show">Show maken</button><button data-s="instellen">Instellen</button></nav>
+<nav id="nav"><button data-s="live">Live</button><button data-s="tekst">Tekst</button><button data-s="tekenen">Tekenen</button><button data-s="show">Show maken</button><button data-s="livemuziek">Live muziek</button><button data-s="instellen">Instellen</button></nav>
 <main>
 <section id="live"><div class="paginas" id="paginas"></div><div class="rij"><p class="uitleg vul" id="paginauitleg"></p><button id="webcam">Foto's maken met webcam...</button></div><label class="vink" id="viavak" hidden><input type="checkbox" id="via"> Laat de computer deze reeksen spelen (trager, maar werkt ook als de laser een reeks niet snapt)</label>
 <div class="twee"><div class="raster" id="raster"></div><div class="zij">
@@ -3046,10 +3297,21 @@ Gelukkig nieuwjaar</textarea>
 <div id="blokstijl" style="margin-top:12px" hidden><input type="text" id="bloktekst" maxlength="80" aria-label="Tekst van dit blok" style="width:100%;margin-bottom:8px"><div class="kleuren" id="blokkleur"></div><div class="rij" style="margin-top:8px"><label for="blokbeweging">Beweging</label><select id="blokbeweging"></select></div></div>
 <div class="knoppen" id="blokknoppen" style="margin-top:10px"><button id="bloktoon">Toon op laser</button><button id="blokbewerk">Bewerken</button><button id="blokkopie">Dupliceren</button><button id="blokknip">In tweeen bij streep</button><button id="blokweg">Weg (Delete)</button><button id="bloknul">Begint om 0:00</button></div>
 <p class="uitleg" style="margin-top:12px">Nieuwe beelden komen bij de streep. Sleep blokken naar elke gewenste tijd; lege stukken zijn donker. Rechtsklik voor knippen, kopieren en plakken. Sleep over een leeg stuk om meer blokken te kiezen. Muiswiel zoomt, Shift+muiswiel schuift.</p><p class="uitleg" style="margin-top:8px">Muziek: sleep een nummer om het te verschuiven, ook over een ander nummer heen. Trek aan de witte blokjes voor een fade en aan het dB-getal voor het volume. Met Shift schuiven latere nummers en beelden mee.</p></div>
-<div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas" style="margin-bottom:10px"></div><div class="raster" id="biebraster"></div></div>
+<div class="kaart" id="bieb"><h2>Klik om bij de streep te zetten, of sleep naar de tijdlijn</h2><div class="paginas" id="biebpaginas"></div><div class="raster" id="biebraster"></div></div>
 <div class="kaart"><h2>Oud en nieuw</h2><p class="uitleg">Laat je show vanzelf beginnen op een vaste tijd, of precies om 0:00 aftellen tot nul.</p><p><button class="hoofd" id="klaarzetten" style="width:100%">Show klaarzetten...</button></p><p><button id="oefen15" style="width:100%">Oefen de laatste 15 tellen</button></p><p class="uitleg" id="klaartekst"></p><p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 35 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="livemuziek"><div class="rij"><button class="hoofd" id="lmstart" style="font-size:17px;padding:12px 24px">Start Live Mode</button><label for="lmbron">Geluid van</label><select id="lmbron"><option value="computer">Deze computer</option><option value="microfoon">Microfoon</option></select><label class="vink"><input type="checkbox" id="lmlaser" checked> Naar de laser</label><span class="uitleg" id="lmstatus">Uit</span><span class="vul"></span><i id="lmtel"></i><b id="lmbpm" style="min-width:110px"></b></div>
+<p class="uitleg">Bij Deze computer vraagt de browser wat je wilt delen: kies je hele scherm en zet Ook systeemaudio delen aan. Alleen het geluid wordt gebruikt, en alles blijft op je computer. Lukt dat niet, dan luistert het programma met de microfoon.</p>
+<div class="lm"><canvas id="lmbeeld"></canvas><div class="zij"><div class="kaart"><h2>Wat het geluid doet</h2>
+<div class="veld"><label for="lmbas"><span>Bas: pulseren op de maat</span></label><div class="meter"><i id="lmmbas" style="background:#ff5a5a"></i></div><input type="range" id="lmbas" min="0" max="250" value="100"></div>
+<div class="veld"><label for="lmmidden"><span>Midden: draaisnelheid</span></label><div class="meter"><i id="lmmmidden" style="background:#35d07f"></i></div><input type="range" id="lmmidden" min="0" max="250" value="100"></div>
+<div class="veld"><label for="lmhoog"><span>Hoog: kleur</span></label><div class="meter"><i id="lmmhoog" style="background:#5aa2ff"></i></div><input type="range" id="lmhoog" min="0" max="250" value="100"></div>
+<div class="veld"><label for="lmgrootte">Grootte</label><input type="range" id="lmgrootte" min="30" max="100" value="100"></div>
+<p><label class="vink"><input type="checkbox" id="lmsnel"> Snel bijsturen (werkt niet op elke laser)</label></p></div>
+<div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
+<p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
+
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 36 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -3063,7 +3325,7 @@ Gelukkig nieuwjaar</textarea>
 <p id="nuluitleg" style="font-size:17px;font-weight:600;margin:16px 0 4px"></p><p class="uitleg" id="nulbeeld"></p>
 <p><label class="vink"><input type="checkbox" id="feest"> Feestfiguren tot de show begint</label></p>
 <p class="uitleg">Laat het programma, de laptop en de laser aan staan, met de laptop aan de lader. Zet slaapstand uit. De klok van je computer bepaalt het moment, dus zorg dat die gelijk loopt. Eerst een generale? Kies hierboven een moment over een kwartier.</p>
-<div class="rij" style="margin-top:14px"><button class="hoofd" id="nulstart">Klaarzetten</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Annuleren</button></div></dialog><dialog id="muziekdialoog" style="width:860px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p style="margin:10px 0"><label class="vink"><input type="checkbox" id="muziekmee"> Latere nummers en beelden schuiven mee als je een begintijd verandert</label></p><p class="uitleg">Nummers mogen over elkaar heen liggen: dan hoor je ze allebei. Met een fade out van het ene en een fade in van het andere nummer lopen ze vloeiend over. Je kunt dit ook op de tijdlijn slepen. Ctrl+Z maakt alles ongedaan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div id="showlijst" style="min-width:560px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button type="button" onclick="this.closest('dialog').close('nee')">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
+<div class="rij" style="margin-top:14px"><button class="hoofd" id="nulstart">Klaarzetten</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Annuleren</button></div></dialog><dialog id="muziekdialoog" style="width:860px"><h2 style="margin-top:0">Muziek</h2><div id="muzieklijst"></div><p style="margin:10px 0"><label class="vink"><input type="checkbox" id="muziekmee"> Latere nummers en beelden schuiven mee als je een begintijd verandert</label></p><p class="uitleg">Nummers mogen over elkaar heen liggen: dan hoor je ze allebei. Met een fade out van het ene en een fade in van het andere nummer lopen ze vloeiend over. Je kunt dit ook op de tijdlijn slepen. Ctrl+Z maakt alles ongedaan.</p><div class="rij" style="margin-top:14px"><button class="hoofd" id="muziekerbij">Nummers toevoegen...</button><button id="muziekanders">Alles vervangen...</button><span class="vul"></span><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="showdialog"><h2 style="margin-top:0">Mijn shows</h2><p class="uitleg">Met Ervoor en Erna plak je een show vast aan de show die nu open staat, met de muziek erbij. Het resultaat wordt een nieuwe show; je bewaarde shows veranderen niet.</p><div class="rij" style="margin:12px 0"><button class="hoofd" id="showuit">Deze show exporteren</button><button id="showin">Show importeren...</button><span class="uitleg" style="flex-basis:100%">Exporteren maakt een bestand met de show en alle muziek erin. Op een andere computer importeer je dat bestand, of je sleept het in dit venster.</span></div><div id="showlijst" style="min-width:680px;max-height:50vh;overflow:auto"></div><p><label class="vink"><input type="checkbox" id="muziekaf"> De eerste show stopt na het laatste beeld, ook als de muziek nog doorloopt</label></p><div class="rij" style="margin-top:14px;justify-content:flex-end"><button onclick="this.closest('dialog').close()">Sluiten</button></div></dialog><dialog id="naamdialoog"><form method="dialog"><h2 style="margin-top:0">Naam en plaatje</h2><p class="uitleg">Kijk op de muur wat dit nummer laat zien, geef het een naam en klik eventueel het plaatje aan dat erop lijkt.</p><p><input type="text" id="nieuwenaam" style="width:100%" maxlength="40"></p><div id="galerij"></div><div class="rij" style="margin-top:14px;justify-content:flex-end"><button type="button" onclick="this.closest('dialog').close('nee')">Annuleren</button><button class="hoofd" value="ja">Bewaren</button></div></form></dialog>
 <dialog id="songdialoog" style="width:760px"><h2 style="margin-top:0">Songtekst op de muziek</h2><div id="songinvoer"><p class="uitleg" id="songstand"></p><textarea id="songtekst" spellcheck="false" style="width:100%;height:230px;margin:10px 0" aria-label="Songtekst"></textarea>
 <div class="rij"><button id="songopen">Timingbestand openen...</button><button id="songtik">Meetikken op de muziek</button><button id="songlrc">Bewaar als .lrc</button></div>
 <div class="rij" style="margin-top:14px"><div class="kleuren" id="songkleur"></div><label class="vink"><input type="checkbox" id="songwissel"> Elke regel andere kleur</label><label class="vink"><input type="checkbox" id="songhoofd" checked> Hoofdletters (sneller en scherper)</label></div>
@@ -4111,6 +4373,45 @@ Vloeiend laten overlopen|Crossfade
 Fade out van 5 seconden|Fade out over 5 seconds
 Fades weghalen|Remove fades
 Tijden en volume invullen...|Enter times and volume...
+Live muziek|Live music
+geen verbinding|not connected
+heel zwak|very weak
+zwak|weak
+redelijk|fair
+goed|good
+uitstekend|excellent
+Bereik opnieuw meten|Measure signal again
+Bereik meten...|Measuring signal...
+Exporteren|Export
+Deze show exporteren|Export this show
+Show importeren...|Import show...
+Exporteren maakt een bestand met de show en alle muziek erin. Op een andere computer importeer je dat bestand, of je sleept het in dit venster.|Export creates one file with the show and all its music. On another computer, import that file or drop it into this window.
+Bestand maken...|Creating file...
+Dit is geen showbestand, of het is beschadigd.|This is not a show file, or it is damaged.
+Dit showbestand is te groot.|This show file is too large.
+Geluid van|Sound from
+Deze computer|This computer
+Microfoon|Microphone
+Naar de laser|Send to laser
+Luistert naar het geluid van je computer|Listening to your computer's sound
+Luistert met de microfoon|Listening with the microphone
+Bij Deze computer vraagt de browser wat je wilt delen: kies je hele scherm en zet Ook systeemaudio delen aan. Alleen het geluid wordt gebruikt, en alles blijft op je computer. Lukt dat niet, dan luistert het programma met de microfoon.|With This computer, the browser asks what you want to share: choose your entire screen and switch on Also share system audio. Only the sound is used, and everything stays on your computer. If that fails, the program listens with the microphone.
+Wat het geluid doet|What the sound does
+Bas: pulseren op de maat|Bass: pulse on the beat
+Midden: draaisnelheid|Mids: rotation speed
+Hoog: kleur|Treble: color
+Snel bijsturen (werkt niet op elke laser)|Fast updates (does not work on every laser)
+Figuur|Figure
+Er kwam geen computergeluid mee. Zet bij het delen Ook systeemaudio delen aan. Ik luister nu met de microfoon.|No computer sound was shared. Switch on Also share system audio when sharing. Listening with the microphone for now.
+Computergeluid is niet gedeeld. Ik luister nu met de microfoon.|Computer sound was not shared. Listening with the microphone for now.
+Geen microfoon gevonden.|No microphone found.
+Geen toestemming voor geluid. Klik opnieuw op Start Live Mode en sta het toe.|No permission for sound. Click Start Live Mode again and allow it.
+Het delen van geluid is gestopt.|Sound sharing has stopped.
+Er is geen laser verbonden. Je ziet het nu alleen op het scherm.|No laser is connected. For now you only see it on screen.
+Geen geluid meer van het venster.|No more sound from the window.
+Dit figuur kan niet meebewegen.|This figure cannot follow the music.
+Maat zoeken...|Finding the beat...
+Stil|Silent
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -4141,7 +4442,7 @@ const ZINNEN=[
 [/^De show begint (.*) om ([\d:]+) en duurt (\S+)\.$/,"The show starts on $1 at $2 and lasts $3."],[/^De show begint (.*) om ([\d:]+), (\S+) voor 0:00\.$/,"The show starts on $1 at $2, $3 before midnight."],[/^De show had al moeten beginnen en springt meteen naar het goede punt\. 0:00 is op (.*) om (.*)\.$/,"The show should have started already and will jump to the right point. Midnight is on $1 at $2."],[/^Op 0:00 zie je: (.*)$/,"At midnight you see: $1"],
 [/^(\d+) beelden passen niet$/,"$1 images do not fit"],[/^(\d+) beelden passen niet in de tijd en worden overgeslagen\..*$/,"$1 images do not fit in time and are skipped. They are marked red on the timeline."],[/^(\d+) beelden weggehaald\..*$/,"$1 images removed. The image before them stays on longer."],
 [/^(Dit blok|Het blok ervoor) duurt (\S+) sec\. te kort$/,(m,a,b)=>`${a=="Dit blok"?"This block":"The block before it"} is ${b.replace(",",".")} sec. too short`],
-[/^Bij de streep \((.*)\)$/,"At the marker ($1)"],[/^duurt ([\d:]+)$/,"lasts $1"],[/^(.*) weghalen\?$/,"Remove $1?"],[/^Niet gevonden: (.*)\. Voeg dit nummer opnieuw toe\.$/,"Not found: $1. Add this song again."],
+[/^Bij de streep \((.*)\)$/,"At the marker ($1)"],[/^duurt ([\d:]+)$/,"lasts $1"],[/^(.*) weghalen\?$/,"Remove $1?"],[/^Bereik: (.*?)( \((-?\d+) dBm\))?(\. Opdrachten komen nu traag aan\.)?$/,(m,a,b,c,d)=>`Signal: ${tr(a)}${b||""}${d?". Commands are arriving slowly now.":""}`],[/^Live muziek: (.*)$/,(m,a)=>"Live music: "+tr(a)],[/^(.*) staat bij je downloads \((.*) MB\)\.$/,"$1 is in your downloads ($2 MB)."],[/^(.*) importeren\.\.\.$/,"Importing $1..."],[/^(.*) is toegevoegd aan je shows\.$/,"$1 has been added to your shows."],[/^De muziek (.*) is niet gevonden\. Kies het nummer eerst opnieuw\.$/,"The music $1 was not found. Choose the song again first."],[/^De muziek (.*) ontbreekt in dit bestand\.$/,"The music $1 is missing from this file."],[/^Niet gevonden: (.*)\. Voeg dit nummer opnieuw toe\.$/,"Not found: $1. Add this song again."],
 [/^(.*) is (\S+) te lang voor deze plek\..*$/,"$1 is $2 too long for this place. OK: later songs and images move along. Cancel: the songs overlap."],[/^(.*) is vervangen door (.*)\.$/,"$1 has been replaced by $2."],[/^(.*) begint nu op (.*)\.$/,"$1 now starts at $2."],
 [/^Opgeslagen als (.*)\.$/,"Saved as $1."],[/^(.*) is verwijderd\.$/,"$1 has been deleted."],[/^(.*) is weg\. Je beelden staan er nog\.$/,"$1 has been removed. Your images are still there."],
 [/^(.*) is niet te lezen\. Er is niets veranderd\.$/,"$1 cannot be read. Nothing has changed."],
@@ -4183,7 +4484,7 @@ const TOETS="1234567890qwertyuiopasdfghjkl;zxcvbnm,./", MAX=340;
 let D,S={stappen:[],muziek:null},stand={},pagina="Laseranimaties",actief=-1,tab="live";
 /* Seconden tot een klaargezette show begint, of 0. */
 const klaarVoor=()=>stand.show?.klaar?Math.max(0,stand.show.begin-Date.now()/1000):0;
-const STOPT=new Set(["toon","speel","auto","donker","in_laser","kies_laser","overgangtest","zoek_laser","verbind","middernacht"]);
+const STOPT=new Set(["toon","speel","auto","donker","in_laser","kies_laser","overgangtest","muziek_modus","meet_bereik","zoek_laser","verbind","middernacht"]);
 async function vraag(wat,data={}){
   if(STOPT.has(wat)&&klaarVoor()>1){if(wat=="verbind")return{};if(!confirm("Je show staat klaar en stopt dan. Toch doorgaan?"))throw new Error("show blijft klaarstaan")}
   let a;try{const r=await fetch("/"+wat,{method:"POST",headers:{"X-Sleutel":sleutel},body:JSON.stringify(data)});a=await r.json()}
@@ -4220,15 +4521,20 @@ function vak(s,klik,toets){const b=document.createElement("button");b.className=
 /* ---- navigatie ---- */
 /* Zonder laser begint het programma bij Instellen en blijft het af en toe zoeken; alles is gewoon te gebruiken. */
 let zoektNog=true,laserProbeer=0;
-function toonLaser(n){const l=n.laser,bezig=n.soort=="bezig",lijst=(l.gevonden||[]).filter(x=>!n.verbonden||x.adres!=l.adres);
+function bereikIcoon(k,m=1){return `<svg class="bereik${k==1?" zwak":""}" viewBox="0 0 30 22" width="${30*m}" height="${22*m}" aria-hidden="true"><circle class="${k>0?"vol":""}" cx="3" cy="19" r="2.4"/>${[1,2,3,4].map(i=>`<rect class="${k>i?"vol":""}" x="${1+i*5.6}" y="${17-i*4.1}" width="4" height="${4.4+i*4.1}" rx="1.8"/>`).join("")}</svg>`}
+const BEREIK=["geen verbinding","heel zwak","zwak","redelijk","goed","uitstekend"];
+function toonBereik(n){const s=n.signaal||{niveau:0},k=[s.niveau,s.dbm,s.traag,taalNu,n.verbonden].join("|");if($("bereik").dataset.k==k)return;$("bereik").dataset.k=k;const t=`Bereik: ${BEREIK[s.niveau]}`;$("bereik").innerHTML=bereikIcoon(s.niveau);$("bereik").title=t;$("bereik").setAttribute("aria-label",t);$("bereikgroot").innerHTML=bereikIcoon(s.niveau,1.4);$("bereikrij").hidden=!n.verbonden;
+  $("bereiktekst").textContent=`Bereik: ${BEREIK[s.niveau]}`+(s.dbm==null?"":` (${s.dbm} dBm)`)+(s.traag?". Opdrachten komen nu traag aan.":"")}
+$("bereik").onclick=()=>$("laserknop").click();$("bereikmeet").onclick=()=>{if(stand.loopt){meld("Er loopt al een show.",true);return}vraag("meet_bereik")};
+function toonLaser(n){toonBereik(n);volgLive(n);$("bereikmeet").disabled=n.soort=="bezig"||n.loopt;const l=n.laser,bezig=n.soort=="bezig",lijst=(l.gevonden||[]).filter(x=>!n.verbonden||x.adres!=l.adres);
   if(zoektNog&&n.verbonden){zoektNog=false;if(tab=="instellen"&&!anders)ga("live")}else if(zoektNog&&!bezig&&!n.loopt&&luisterStart==null&&!(l.gevonden?.length>1)&&Date.now()>laserProbeer){if(laserProbeer)vraag("verbind");laserProbeer=Date.now()+30000}
   $("laserlamp").className=n.verbonden?"aan":"";$("lasernaam").textContent=n.verbonden?"Verbonden":bezig?n.tekst:"Niet verbonden";$("laseruitleg").textContent=n.verbonden?`${l.naam} (${l.adres})`:n.soort=="fout"?n.tekst:"";
   $("laserzoek").disabled=bezig||n.loopt;$("laserknop").textContent=n.verbonden?"Laser-instellingen":"Zoek laser";$("laserzoek").textContent=n.verbonden?"Zoek andere laser":"Zoek laser";
-  const k=JSON.stringify([lijst,bezig]);if($("laserlijst").dataset.k!=k){$("laserlijst").dataset.k=k;$("laserlijst").replaceChildren(...lijst.map(x=>{const d=document.createElement("div");d.className="rij";d.style.marginTop="10px";const b=document.createElement("span");b.style.flex=1;b.textContent=`${x.naam} (${x.adres})`;const e=document.createElement("button");e.textContent="Verbind";e.disabled=bezig;e.onclick=()=>{stopGeluid();vraag("kies_laser",x)};d.append(b,e);return d}))}}
+  const k=JSON.stringify([lijst,bezig]);if($("laserlijst").dataset.k!=k){$("laserlijst").dataset.k=k;$("laserlijst").replaceChildren(...lijst.map(x=>{const d=document.createElement("div");d.className="rij";d.style.marginTop="10px";const b=document.createElement("span");b.style.flex=1;b.textContent=`${x.naam} (${x.adres})`;if(x.sterkte){const i=document.createElement("span");i.innerHTML=bereikIcoon(x.sterkte>=-62?5:x.sterkte>=-70?4:x.sterkte>=-78?3:x.sterkte>=-86?2:1);i.title=x.sterkte+" dBm";d.append(i)}const e=document.createElement("button");e.textContent="Verbind";e.disabled=bezig;e.onclick=()=>{stopGeluid();vraag("kies_laser",x)};d.append(b,e);return d}))}}
 $("laserknop").onclick=()=>{anders=true;ga("instellen");$("laserkaart").scrollIntoView();if(!stand.verbonden&&stand.soort!="bezig"&&!stand.loopt)$("laserzoek").click()};
 let anders=false;$("nav").addEventListener("click",()=>anders=true);
 $("laserzoek").onclick=()=>{stopGeluid();laserProbeer=Date.now()+30000;vraag("zoek_laser")};
-function ga(s){tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();hertekenStraks()}
+function ga(s){tab=s;if(s=="show"&&bewerk){bewerk=null;toonBewerk()}document.querySelectorAll("section").forEach(e=>e.classList.toggle("aan",e.id==s));document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("aan",e.dataset.s==s));document.activeElement?.blur();if(s=="show")vulBieb();if(s=="tekenen")tekenVlak();if(s=="live")tekenPad();if(s=="livemuziek")vulLiveMuziek();hertekenStraks()}
 $("nav").onclick=e=>e.target.dataset.s&&ga(e.target.dataset.s);
 $("uit").onclick=()=>{stopGeluid();vraag("uit")};$("donker").onclick=()=>vraag("donker");
 $("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
@@ -4561,7 +4867,7 @@ $("tikhier").onclick=tikRegel;$("tikterug").onclick=tikTerug;$("tikklaar").oncli
 $("songdialoog").onclose=()=>{if(tikregels)tikKlaar(true)};
 /* Bestanden kiezen of op het venster laten vallen */
 const TEKSTBESTAND=/\.(lrc|srt|vtt)$/i;
-async function openBestanden(l,vervang,plek){const liedjes=l.filter(f=>/^audio\//.test(f.type)||/\.(mp3|m4a|wav|flac|ogg|aac|opus)$/i.test(f.name)),teksten=l.filter(f=>TEKSTBESTAND.test(f.name));
+async function openBestanden(l,vervang,plek){const pak=l.find(f=>/\.(lasershow|zip)$/i.test(f.name));if(pak){importeer(pak);return}const liedjes=l.filter(f=>/^audio\//.test(f.type)||/\.(mp3|m4a|wav|flac|ogg|aac|opus)$/i.test(f.name)),teksten=l.filter(f=>TEKSTBESTAND.test(f.name));
   if(!liedjes.length&&!teksten.length){meld("Laat hier muziek of een .lrc, .srt of .vtt bestand vallen.");return}
   if(liedjes.length){const nieuw=await voegMuziek(liedjes,vervang,plek);if(!nieuw)return;songT=nieuw[0].t}else songT=audio?basis(lied(streep)):0;
   const kaalNaam=s=>s.replace(/\.\w+$/,"").toLowerCase();
@@ -4707,7 +5013,12 @@ async function slaOp(naam){if(!S.b.length){meld("De show is nog leeg.");return}
   if(a.bestaat){if(a.bestaat!=S.naam&&!confirm(`Er is al een show "${a.bestaat}". Vervangen?`))return;zelfde=true;a=await v()}
   S.naam=a.naam;D.shows=a.shows;vulShows();bewaar(false);meld(`Opgeslagen als ${a.naam}.`)}
 function toonShows(){const knop=(t,f)=>{const e=document.createElement("button");e.textContent=t;e.onclick=f;return e},rij=(naam,n,...extra)=>{const d=document.createElement("div");d.className="rij";d.style.padding="6px 0";const b=document.createElement("b");b.textContent=naam;b.style.flex=1;d.append(b);if(S.b.length)d.append(knop("Ervoor",()=>plakShow(n,true)),knop("Erna",()=>plakShow(n,false)));d.append(...extra);return d};
-  $("showlijst").replaceChildren(...D.shows.map(n=>rij(n,n,knop("Openen",()=>{$("showdialog").close();openShow(n)}),knop("Verwijderen",async()=>{if(!confirm(`Show "${n}" verwijderen?`))return;const a=await vraag("verwijder_show",{naam:n});D.shows=a.shows;if(S.naam==n){S.naam=null;bewaar()}vulShows();toonShows();meld(`${n} is verwijderd.`)}))),...(S.b.length?D.sjablonen.map(n=>rij("Aftelshow: "+n,n)):[]));if(!$("showlijst").children.length)$("showlijst").textContent="Je hebt nog geen shows opgeslagen."}
+  $("showlijst").replaceChildren(...D.shows.map(n=>rij(n,n,knop("Openen",()=>{$("showdialog").close();openShow(n)}),knop("Exporteren",()=>exporteer({naam:n})),knop("Verwijderen",async()=>{if(!confirm(`Show "${n}" verwijderen?`))return;const a=await vraag("verwijder_show",{naam:n});D.shows=a.shows;if(S.naam==n){S.naam=null;bewaar()}vulShows();toonShows();meld(`${n} is verwijderd.`)}))),...(S.b.length?D.sjablonen.map(n=>rij("Aftelshow: "+n,n)):[]));if(!$("showlijst").children.length)$("showlijst").textContent="Je hebt nog geen shows opgeslagen."}
+/* Een show met alle muziek in een bestand (.lasershow is een gewone zip). */
+async function exporteer(d){meld("Bestand maken...");const r=await fetch("/exporteer",{method:"POST",headers:{"X-Sleutel":sleutel},body:JSON.stringify(d)}).catch(()=>null);if(!r){meld("Het programma op de computer reageert niet. Start het opnieuw.",true);return}
+  if(/json/.test(r.headers.get("Content-Type"))){meld((await r.json()).fout,true);return}const b=await r.blob(),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=d.naam.replace(/[^\p{L}\p{N} ._-]/gu,"")+".lasershow";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);meld(`${a.download} staat bij je downloads (${(b.size/1e6).toFixed(1)} MB).`)}
+async function importeer(f){meld(`${f.name} importeren...`);const r=await fetch("/importeer/"+encodeURIComponent(f.name),{method:"POST",headers:{"X-Sleutel":sleutel},body:f}).catch(()=>null),a=r?await r.json():{fout:"Het programma op de computer reageert niet. Start het opnieuw."};if(a.fout){meld(a.fout,true);return}D.shows=a.shows;vulShows();if($("showdialog").open)$("showdialog").close();ga("show");await openShow(a.naam);meld(`${a.naam} is toegevoegd aan je shows.`)}
+$("showuit").onclick=()=>{if(!S.b.length){meld("De show is nog leeg.");return}exporteer({naam:S.naam||"Mijn show",stappen:stappen(),muziek:S.muziek})};$("showin").onclick=()=>kiesBestand(".lasershow,.zip",importeer);
 /* Twee shows achter elkaar: beelden schuiven op en de nummers van allebei blijven losse stroken. */
 async function plakShow(naam,ervoor){if(S.vuil&&S.naam&&confirm(`Eerst je wijzigingen in "${S.naam}" opslaan?`))await slaOp(S.naam);
   $("showdialog").close();stopGeluid();meld("Shows samenvoegen...");
@@ -4747,8 +5058,57 @@ let formaatklok,formaatVast=0;const toonFormaat=v=>{document.querySelectorAll(".
 document.querySelectorAll(".formaat").forEach(e=>e.oninput=()=>{toonFormaat(e.value);formaatVast=Date.now()+6000;clearTimeout(formaatklok);formaatklok=setTimeout(()=>vraag("formaat",{formaat:+e.value}),400)});
 $("vertraging").onchange=e=>{e.target.value=vertraging();try{localStorage.vertraging=e.target.value}catch{}};try{$("vertraging").value=localStorage.vertraging||0}catch{}
 $("inlaser").onclick=async()=>{const a=await vraag("in_laser",{stappen:stappen()});if(confirm(`De laser krijgt een programma van ${a.beelden} beelden.${a.overgeslagen?` ${a.overgeslagen} beelden gaan niet mee (tekst, tekeningen of effecten).`:""}\nDit vervangt het programma dat nu in de laser staat. Doorgaan?`)){stopGeluid();vraag("in_laser",{stappen:stappen(),doen:true})}};
-let klaar=false;$("afsluiten").onclick=async()=>{klaar=true;stopGeluid();await vraag("stop");document.body.innerHTML='<p style="padding:40px;font-size:20px">De laser gaat uit en het programma stopt. Controleer of de laser donker is. Je kunt dit venster sluiten.</p>'};
+let klaar=false;$("afsluiten").onclick=async()=>{klaar=true;stopLive();stopGeluid();await vraag("stop");document.body.innerHTML='<p style="padding:40px;font-size:20px">De laser gaat uit en het programma stopt. Controleer of de laser donker is. Je kunt dit venster sluiten.</p>'};
 addEventListener("pagehide",()=>{if(!klaar)navigator.sendBeacon("/dicht?s="+encodeURIComponent(sleutel),JSON.stringify({venster:"@@VENSTER@@"}))});
+
+/* ---- live muziek: geluid van de computer of de microfoon stuurt de laser ---- */
+/* Bas = pulseren op de maat, midden = draaisnelheid, hoog = kleur. Het venster luistert 50 keer per seconde; de laser krijgt op de tel een nieuw rondje beelden en herhaalt dat zelf. */
+let LM=null,LMwil=true,LMvast=0;const LMf={i:0,lijst:[],tel:0,laatst:0,hoek:0,links:false},LMg={bas:1,midden:1,hoog:1},LMband={bas:[30,150],midden:[250,2200],hoog:[4500,13000]};
+const lmMaat=new Float32Array(500);
+async function pakComputer(){if(!navigator.mediaDevices?.getDisplayMedia)throw new Error("kan niet");const s=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:1},audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,suppressLocalAudioPlayback:false},systemAudio:"include",windowAudio:"system",monitorTypeSurfaces:"include",selfBrowserSurface:"exclude"});if(!s.getAudioTracks().length){s.getTracks().forEach(t=>t.stop());throw new Error("geen geluid")}return s}
+const pakMicrofoon=()=>navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+async function startLive(){if(LM){stopLive();return}if(stand.loopt&&!stand.muziek){if(klaarVoor()>1){if(!confirm("Je show staat klaar en stopt dan. Toch doorgaan?"))return}stopGeluid();vraag("uit")}
+  const knop=$("lmstart");knop.disabled=true;let stroom,bron=$("lmbron").value;try{if(bron=="computer")try{stroom=await pakComputer()}catch(e){bron="microfoon";meld(e.message=="geen geluid"?"Er kwam geen computergeluid mee. Zet bij het delen Ook systeemaudio delen aan. Ik luister nu met de microfoon.":"Computergeluid is niet gedeeld. Ik luister nu met de microfoon.")}
+    if(!stroom)stroom=await pakMicrofoon()}catch(e){meld(e.name=="NotFoundError"?"Geen microfoon gevonden.":"Geen toestemming voor geluid. Klik opnieuw op Start Live Mode en sta het toe.",true);knop.disabled=false;return}
+  const c=new AudioContext({latencyHint:"interactive"}),an=c.createAnalyser();an.fftSize=2048;an.smoothingTimeConstant=.35;an.minDecibels=-110;const lijn=c.createMediaStreamSource(new MediaStream(stroom.getAudioTracks()));lijn.connect(an);c.resume();
+  const klok=new Worker(URL.createObjectURL(new Blob(["setInterval(()=>postMessage(0),20)"],{type:"text/javascript"})));
+  LM={c,an,stroom,klok,lijn,bron,db:new Float32Array(an.frequencyBinCount),top:{bas:0,midden:0,hoog:0},nu:{bas:0,midden:0,hoog:0},traag:{bas:0,midden:0,hoog:0},vorig:0,k:Math.floor(Date.now()/20),bpm:120,nul:Date.now()/1000,zeker:0,reken:0,stil:Date.now(),stuur:0,bezig:false};lmMaat.fill(0);
+  klok.onmessage=luisterLive;stroom.getAudioTracks()[0].onended=()=>{if(LM){stopLive();meld("Het delen van geluid is gestopt.")}};knop.disabled=false;LMwil=$("lmlaser").checked;LMvast=0;toonLive();if(LMwil)lmNaarLaser()}
+function stopLive(){const m=LM;LM=null;if(!m)return;m.klok.terminate();m.stroom.getTracks().forEach(t=>t.stop());m.c.close();if(stand.muziek||LMvast)vraag("uit");LMvast=0;toonLive()}
+function toonLive(){$("lmstart").textContent=LM?"Stop Live Mode":"Start Live Mode";$("lmstart").classList.toggle("hoofd",!LM);$("lmbron").disabled=!!LM;$("lmstatus").textContent=LM?LM.bron=="computer"?"Luistert naar het geluid van je computer":"Luistert met de microfoon":"Uit"}
+/* Elke 20 ms: hoeveel bas, midden en hoog er nu is, van 0 tot 1. Hard of zacht afgespeeld maakt niet uit: de piek van de laatste tijd telt als 1. */
+function luisterLive(){const m=LM;if(!m)return;const nu=Date.now(),stap=m.c.sampleRate/m.an.fftSize;m.an.getFloatFrequencyData(m.db);let totaal=0;
+  for(const b in LMband){const[a,z]=LMband[b];let s=0,n=0;for(let i=Math.max(1,Math.round(a/stap));i<=z/stap&&i<m.db.length;i++,n++)s+=10**(Math.max(-120,m.db[i])/10);const v=Math.sqrt(s/Math.max(1,n));totaal=Math.max(totaal,v);m.top[b]=Math.max(v,m.top[b]*.9985,2e-4);const w=v<6e-5?0:klem(v/m.top[b]*LMg[b],0,1);m.nu[b]=w>m.nu[b]?w:m.nu[b]*.86+w*.14;m.traag[b]+=(w-m.traag[b])*(b=="bas"?.08:.04);if(b=="bas"){m.ruw=v/m.top[b];m.piek=Math.max(w,(m.piek||0)*.975)}}
+  if(totaal>1.2e-4)m.stil=nu;const k=Math.floor(nu/20),op=Math.max(0,m.ruw-m.vorig);m.vorig=m.ruw;for(;m.k<k;m.k++)lmMaat[(m.k+1)%500]=0;lmMaat[k%500]=Math.max(lmMaat[k%500],op);
+  if(nu-m.reken>900){m.reken=nu;zoekMaat(m,k)}
+  const slag=Math.floor((nu/1000-m.nul)*m.bpm/60);if(slag!=LMf.tel){LMf.tel=slag;LMf.beurt=(LMf.beurt||0)+1;if($("lmwissel").checked&&LMf.beurt%(+$("lmtellen").value)==0)kiesLive(null)}
+  if(LMvast&&nu-m.stuur>180&&!m.bezig)stuurLive(m)}
+/* Zoekt het tempo en de plaats van de tel in de basslagen van de laatste 10 seconden. */
+function zoekMaat(m,k){const n=500,x=new Float32Array(n);let gem=0;for(let i=0;i<n;i++){x[i]=lmMaat[(k-n+1+i+n*1e9)%n];gem+=x[i]/n}if(gem<.002){m.zeker*=.7;return}for(let i=0;i<n;i++)x[i]-=gem;
+  const cor=l=>{const i=Math.floor(l),d=l-i;let s=0;for(let j=0;j+i+1<n;j++)s+=x[j]*(x[j+i]*(1-d)+x[j+i+1]*d);return s/(n-i)};const nul=cor(0)||1e-9;let best=-1,bpm=m.bpm;
+  for(let t=72;t<176;t+=.5){const l=3000/t,s=(cor(l)+.6*cor(2*l)+.4*cor(3*l))/2/nul*Math.exp(-.5*(Math.log2(t/122)/.8)**2)*(m.zeker>.3&&Math.abs(t-m.bpm)<2?1.25:1);if(s>best){best=s;bpm=t}}
+  m.zeker=m.zeker*.5+klem(best*2.5,0,1)*.5;if(m.zeker<.2)return;let top=-1,fase=0,fijn=bpm;for(let t=bpm-.6;t<=bpm+.6;t+=.1){const p=3000/t;for(let q=0;q<p;q++){let s=0,c=0;for(let j=n-1-q;j>1;j-=p,c++){const i=Math.round(j);s+=x[i]+.5*((x[i-1]||0)+(x[i+1]||0))}s/=c;if(s>top){top=s;fase=q;fijn=t}}}
+  m.bpm=+fijn.toFixed(1);m.nul=(k-fase)*.02}
+const lmStand=m=>{const stil=Date.now()-m.stil>1500;return{bas:stil?0:m.piek,midden:stil?0:m.traag.midden**.8,hoog:stil?0:m.traag.hoog}};
+function beeldLive(m){const s=LMf.lijst[LMf.i],b=s.beelden[0],v=lmStand(m);return{...v,figuur:[b[0],b[1]],naam:naamVan(s),bpm:m.bpm,nul:m.nul,kleur:Math.floor((LMf.beurt||0)/2),grootte:+$("lmgrootte").value,zeker:!$("lmsnel").checked,linksom:LMf.links,golf:v.bas>.75&&LMf.i%3==0}}
+async function stuurLive(m){m.stuur=Date.now();m.bezig=true;try{await fetch("/muziek_beeld",{method:"POST",headers:{"X-Sleutel":sleutel},body:JSON.stringify(beeldLive(m))})}catch{}m.bezig=false}
+async function lmNaarLaser(){if(!LM)return;if(!stand.verbonden){$("lmlaser").checked=LMwil=false;meld("Er is geen laser verbonden. Je ziet het nu alleen op het scherm.");return}try{stopGeluid();await vraag("muziek_modus",beeldLive(LM));LMvast=Date.now()}catch{$("lmlaser").checked=LMwil=false}}
+/* Een andere knop, Laser uit of een show neemt de laser over: dan sturen we niets meer. */
+function volgLive(n){if(!LMvast)return;if(n.muziek)LMvast=1;else if(LMvast==1||Date.now()-LMvast>25000){LMvast=0;$("lmlaser").checked=LMwil=false;toonLive()}}
+function kiesLive(i){const l=LMf.lijst;if(!l.length)return;if(i==null){do i=Math.floor(Math.random()*l.length);while(l.length>1&&i==LMf.i)}if(i!=LMf.i)LMf.links=!LMf.links;LMf.i=i;[...$("lmraster").children].forEach((b,j)=>b.classList.toggle("aan",j==i))}
+function vulLiveMuziek(){if(!LMf.lijst.length){const al=new Set;LMf.lijst=D.paginas.Feest.filter(s=>{if(s.soort!="figuren")return false;const b=s.beelden[0],k=b[0]+b[1];if(!["lines","arcs","bright_dots"].includes(b[0])||al.has(k))return false;al.add(k);return true})}
+  $("lmraster").replaceChildren(...LMf.lijst.map((s,i)=>vak(s,()=>kiesLive(i))));kiesLive(LMf.i);toonLive()}
+$("lmstart").onclick=startLive;$("lmlaser").onchange=e=>{LMwil=e.target.checked;if(!LM)return;if(LMwil)lmNaarLaser();else{LMvast=0;vraag("uit")}};
+for(const b in LMg){const e=$("lm"+b);try{e.value=localStorage["lm"+b]??100}catch{}LMg[b]=e.value/100;e.oninput=()=>{LMg[b]=e.value/100;try{localStorage["lm"+b]=e.value}catch{}}}
+/* Voorbeeld op het scherm: hetzelfde figuur, 60 keer per seconde. */
+const lmDoek=document.createElement("canvas");let lmTijd=0;
+function tekenLive(){const cv=$("lmbeeld");if(tab!="livemuziek"||!cv.clientWidth)return;const[c,b,h]=vlak(cv),m=LM,nu=performance.now(),dt=Math.min(.1,(nu-lmTijd)/1000);lmTijd=nu;c.fillStyle="#000";c.fillRect(0,0,b,h);const s=LMf.lijst[LMf.i];if(!s)return;
+  const v=m?lmStand(m):{bas:0,midden:0,hoog:0},puls=m?m.nu.bas:0;
+  if(m){const n=64,bw=b/n;for(let i=0;i<n;i++){const j=Math.floor(2*(m.db.length*.55/2)**(i/n)),d=klem((m.db[j]+95)/75,0,1);c.fillStyle=`hsl(${190+i*2.4} 70% ${18+d*16}%)`;c.fillRect(i*bw+1,h-d*h*.4,bw-2,d*h*.4)}}
+  LMf.hoek+=(LMf.links?-1:1)*dt*(m?.15+v.midden*3.2:.1);const maat=Math.min(b,h)*.86*(+$("lmgrootte").value/100)*(m?.62+.38*puls:.75),f=fotoVan(s);if(f?.ok){const D2=600;lmDoek.width=lmDoek.height=D2;const q=lmDoek.getContext("2d"),tint=v.hoog>.45?null:["#5a7dff","#d05bff","#49e08a","#ffffff","#ff5252"][Math.floor((LMf.beurt||0)/2)%(v.hoog<.2?2:5)];q.fillStyle="#000";q.fillRect(0,0,D2,D2);q.filter=tint?"grayscale(1) brightness(2.2)":`saturate(1.6) brightness(1.4) hue-rotate(${Math.round(nu*v.hoog*.12)%360}deg)`;const g=f.i.width/f.i.height,w=g>1?D2:D2*g;q.drawImage(f.i,(D2-w)/2,(D2-w/g)/2,w,w/g);q.filter="none";if(tint){q.globalCompositeOperation="multiply";q.fillStyle=tint;q.fillRect(0,0,D2,D2)}
+    c.save();c.globalCompositeOperation="lighter";c.translate(b/2,h/2);c.rotate(LMf.hoek);c.drawImage(lmDoek,-maat/2,-maat/2,maat,maat);c.restore()}
+  for(const k in LMband){const e=$("lmm"+k);e.style.transform=`scaleX(${m?m.nu[k].toFixed(3):0})`}
+  const op=m?((Date.now()/1000-m.nul)*m.bpm/60)%1:1;$("lmtel").style.background=m&&m.zeker>.2&&op<.2?KLEUR.groen:"#444";$("lmbpm").textContent=m?Date.now()-m.stil>1500?"Stil":m.zeker>.2?`${m.bpm.toFixed(0)} BPM`:"Maat zoeken...":"";}
 
 /* ---- toetsen ---- */
 addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!["range","checkbox"].includes(e.target.type);if(e.ctrlKey&&e.key.toLowerCase()=="s"){e.preventDefault();if(tab=="show"&&!document.querySelector("dialog[open]")&&!e.repeat)slaOp(e.shiftKey?null:S.naam);return}if($("tekortdialoog").open||$("nuldialoog").open||$("showdialog").open||$("muziekdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}return}if($("naamdialoog").open)return;if($("songdialoog").open){if(e.key=="Escape"){stopGeluid();vraag("uit")}if(tikregels){if(e.key==" "||e.key=="Enter"){if(!e.repeat)tikRegel();e.preventDefault()}else if(e.key=="Backspace"){tikTerug();e.preventDefault()}}return}if($("camdialoog").open){if(e.key=="Escape"){camloopt=false;vraag("uit")}return}
@@ -4769,7 +5129,7 @@ let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then
     if(n.formaat&&Date.now()>formaatVast)toonFormaat(n.formaat);
     const w=n.show&&n.show.begin-Date.now()/1000;$("klaartekst").textContent=w>10?`Begint over ${w>3600?Math.floor(w/3600)+" uur en ":""}${Math.floor(w%3600/60)} min ${Math.floor(w%60)} sec.`:""}
   catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}setTimeout(volg,300)}
-let vorig=null;function lus(){const t=lopend();if(t!=null&&tab=="show"){const x=t*zoom;if(!sleep&&(x<vakel.scrollLeft||x>vakel.scrollLeft+vakel.clientWidth-40))vakel.scrollLeft=x-60;tekenLijn();tekenVoorbeeld()}else if(vorig!=null&&tab=="show"){tekenLijn();tekenVoorbeeld()}vorig=t;
+let vorig=null;function lus(){tekenLive();const t=lopend();if(t!=null&&tab=="show"){const x=t*zoom;if(!sleep&&(x<vakel.scrollLeft||x>vakel.scrollLeft+vakel.clientWidth-40))vakel.scrollLeft=x-60;tekenLijn();tekenVoorbeeld()}else if(vorig!=null&&tab=="show"){tekenLijn();tekenVoorbeeld()}vorig=t;
   const f=((Date.now()/1000-maatnul)*(+$("bpm").value||120)/60)%1;$("maatlamp").style.background=f<.2?KLEUR.groen:"#444";requestAnimationFrame(lus)}
 document.addEventListener("change",e=>{if(e.target.type=="range"||e.target.type=="checkbox")e.target.blur()});
 addEventListener("resize",()=>{tekenVlak();tekenPad();maakLengte();hertekenStraks()});

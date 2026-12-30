@@ -52,11 +52,17 @@ Load an `.lrc`, `.srt` or `.vtt` file next to your song, or tap along to set the
 ### 🎹 Play live
 Trigger figures from your keyboard. Change color, size, motion and speed while they run.
 
+### 🔊 Follow any music
+Press **Start Live Mode** and the laser reacts to whatever your computer plays, or to the microphone. Bass pulses on the beat, mids set the rotation speed and treble picks the color.
+
 ### ✏️ Draw and write
 Type text, draw freehand, open an SVG, or search more than 2,000 icons.
 
 ### 🎆 Count down to midnight
 Arm a show. It starts by itself and reaches zero exactly at 0:00.
+
+### 📦 Share a show
+Export a show with all its music as one `.lasershow` file, and drop it into the window on another computer.
 
 ### 🌍 English or Dutch
 Switch the interface with the flags at the top.
@@ -72,6 +78,12 @@ Switch the interface with the flags at the top.
 ### Live mode
 
 ![Live mode with party figures, each on its own key](docs/live.png)
+
+### Live music
+
+![Live music mode: a figure that follows the sound, with bass, mids and treble meters](docs/live-music.png)
+
+The laser gets a new loop of images on the beat, about once a second, and repeats it by itself in between. Bluetooth is too slow for more than that.
 
 ### 116 emoji, drawn for a laser
 
