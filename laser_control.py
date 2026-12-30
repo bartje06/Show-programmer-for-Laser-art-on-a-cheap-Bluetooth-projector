@@ -1537,6 +1537,7 @@ class Laser(threading.Thread):
         self.rssi = None           # signaalsterkte in dBm, gemeten vlak voor het verbinden
         self.pace = []             # hoeveel trager dan normaal de laatste opdrachten gingen
         self.musical = False       # draait de live muziekstand?
+        self.nearby = None         # lasers die langskwamen bij de laatste poging tot verbinden
         self.missed = 0            # vragen waarop de laser niet antwoordde
         self.pinged = 0
         self.mode = None           # stand waarin wij de laser het laatst zetten
@@ -1597,7 +1598,7 @@ class Laser(threading.Thread):
             except (BleakError, TimeoutError):
                 if self.address or chosen or self.ever:
                     raise                               # tijdens een show niet ook nog gaan zoeken
-        lasers = await self.search()
+        lasers = self.nearby if target and self.nearby is not None else await self.search()
         if not lasers:
             raise RuntimeError("geen laser gevonden. Staat hij aan, en is de app op je telefoon dicht?")
         if len(lasers) > 1:
@@ -1606,16 +1607,24 @@ class Laser(threading.Thread):
         await self.connect_to(lasers[0])
 
     async def sight(self, address):
-        """Zoekt de laser op en onthoudt hoe sterk hij binnenkomt. Dat kan alleen voor het verbinden."""
-        seen = {}
+        """Zoekt de laser op en onthoudt hoe sterk hij binnenkomt. Dat kan alleen voor het verbinden.
+
+        Andere lasers die langskomen onthouden we meteen, dan hoeft er daarna niet nog eens gezocht te worden.
+        """
+        seen, others = {}, {}
+        self.nearby = None
 
         def match(device, advert):
+            name = device.name or advert.local_name or ""
+            if name.startswith(DEVICE_NAME):
+                others[device.address] = {"naam": name, "adres": device.address, "sterkte": advert.rssi}
             if device.address.lower() != address.lower():
                 return False
             seen["rssi"] = advert.rssi
             return True
-        device = await BleakScanner.find_device_by_filter(match, timeout=20)
+        device = await BleakScanner.find_device_by_filter(match, timeout=20 if self.in_show else 8)
         if device is None:
+            self.nearby = self.found = sorted(others.values(), key=lambda s: -s["sterkte"])
             raise BleakDeviceNotFoundError(address, f"Device with address {address} was not found.")
         return device, seen["rssi"]
 
@@ -2435,6 +2444,7 @@ class Control:
 
     # gegevens
     def do_start(self, _):
+        write_log(f"-- venster geopend ({process_age():.1f} s na het klikken)" if self.window < 2 else "-- venster ververst")
         pages = {name: steps for name, steps in self.pages.items()}
         shows = self.show_names()
         current = read_json(OWN_SHOW, {"stappen": [], "muziek": None})
@@ -2930,6 +2940,22 @@ def tell(text):
         print(text, file=sys.stderr)
 
 
+def process_age():
+    """Seconden sinds Windows dit programma begon te starten."""
+    if sys.platform != "win32":
+        return time.process_time()
+    try:
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+        if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *[ctypes.byref(t) for t in times]):
+            return 0.0
+        return max(0.0, time.time() - (times[0].value / 1e7 - 11644473600))
+    except (OSError, AttributeError, ValueError):
+        return 0.0
+
+
 def running_window(port):
     """Adres van het programma dat al draait, of None als dat er niet is of net aan het afsluiten is."""
     other = read_json(WINDOW_FILE, {})
@@ -2981,7 +3007,7 @@ def main():
         write_json(WINDOW_FILE, {"poort": args.poort, "sleutel": token})
     except OSError:
         control.token = None
-    write_log("-- programma gestart")
+    write_log(f"-- programma gestart ({process_age():.1f} s na het klikken)")
 
     def free_port():
         server.shutdown()
@@ -3374,7 +3400,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
 <p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 37 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 38 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
