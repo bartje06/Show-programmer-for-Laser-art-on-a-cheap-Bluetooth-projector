@@ -1514,6 +1514,14 @@ def keep_awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000003 if on else 0x80000000)
 
 
+def on_battery():
+    """Draait deze laptop op de accu? False bij een pc, aan de lader, of als het niet te zien is."""
+    if sys.platform != "win32":
+        return False
+    status = (ctypes.c_ubyte * 12)()
+    return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status))) and status[0] == 0
+
+
 class Laser(threading.Thread):
     """Houdt de verbinding open. Alleen de nieuwste opdracht telt; Uit gaat altijd voor."""
 
@@ -3027,7 +3035,7 @@ class Control:
                           "ooit": self.laser.ever},
                 "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
                 "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical, "sluit": self.closing is not None,
-                "bouw": BUILD, "tussen": self.laser.filling, "telefoon": self.phone.server is not None, "bezoek": self.phone.visited,
+                "bouw": BUILD, "tussen": self.laser.filling, "accu": on_battery(), "telefoon": self.phone.server is not None, "bezoek": self.phone.visited,
                 "berichten": self.messages[-60:]}
 
     # afsluiten
@@ -3046,9 +3054,14 @@ class Control:
 
     def watch(self):
         """Wacht op afsluiten, en zet de laser uit als het venster verdwenen is."""
-        warned = False
+        warned = awake = False
         while True:
             time.sleep(0.25)
+            wanted = self.phone.server is not None
+            if wanted != awake:                         # anders is de laptop niet te bereiken met de telefoon
+                awake = wanted
+                if sys.platform == "win32":             # alleen de computer, het scherm mag wel uit
+                    ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if awake else 0x80000000)
             now = time.monotonic()
             if self.closing is not None and now >= self.closing:
                 self.laser.close()
@@ -5195,6 +5208,7 @@ Klaar om te scannen|Ready to scan
 De firewall staat dicht. Klik op Toegang instellen en kies Ja.|The firewall is closed. Click Set up access and choose Yes.
 Opent de pagina niet? Kijk of je telefoon op dezelfde wifi zit en niet op 4G of 5G, en niet op een gastnetwerk. Een andere virusscanner of een laptop van je werk kan het ook tegenhouden.|Does the page not open? Check that your phone is on the same wifi, not on 4G or 5G, and not on a guest network. Another virus scanner or a work laptop can also block it.
 Even wachten. Vraagt Windows om toestemming, kies dan Ja.|One moment. If Windows asks for permission, choose Yes.
+Let op: je laptop draait op de accu. Sluit de lader aan.|Note: your laptop is running on battery. Plug in the charger.
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -5839,7 +5853,8 @@ function nulKijk(){const v=vastBegin(),n=v?0:leesTijd($("nulop").value),d=new Da
 $("klaarzetten").onclick=()=>{const t=nulBlokTijd(),nu=new Date;$("nulop").value=t==null?"":klokTekst(t);if(!$("nultijd").value||new Date($("nultijd").value)<=nu)$("nultijd").value=datumVeld(nieuwjaar());if(!$("nuldialoog").gekozen)$(t==null?"nulbegin":"nulnul").checked=true;$("nuldialoog").gekozen=true;if(vastBegin()&&+new Date($("nultijd").value)==+nieuwjaar())$("nultijd").value=datumVeld(new Date(nieuwjaar()-6e5));nulSoort();$("nuldialoog").showModal()};
 $("klaarboven").onclick=()=>$("klaarzetten").click();$("nulop").oninput=$("nultijd").oninput=nulKijk;$("nulstreep").onclick=()=>{$("nulop").value=klokTekst(streep);nulKijk()};$("nultien").onclick=()=>{$("nulop").value="10:00.0";nulKijk()};
 $("nulstart").onclick=async()=>{const n=nulKijk();if(n==null)return;if(vastBegin()){await middernacht(null,0);$("nuldialoog").close();return}nulPunt=n;const b=S.b.find(b=>Math.abs(b.t-n)<.06);if(b&&!b.middernacht)wijzig(()=>{S.b.forEach(x=>delete x.middernacht);b.middernacht=true});await middernacht(null,b?b.t:n);$("nuldialoog").close()};
-async function middernacht(oefenen,nul=nulBlokTijd()){stopGeluid();if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(audio?audio.duration:0),feest:$("feest").checked,oefenen,nul,tijd:new Date($("nultijd").value)/1000});a.show.klaar=oefenen==null;start(a);if(oefenen==null)meld("De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.")}
+async function middernacht(oefenen,nul=nulBlokTijd()){stopGeluid();if(audio)maakCtx();const a=await vraag("middernacht",{stappen:stappen(audio?audio.duration:0),feest:$("feest").checked,oefenen,nul,tijd:new Date($("nultijd").value)/1000});a.show.klaar=oefenen==null;start(a);if(oefenen==null)meld("De show staat klaar. Laat dit venster open en gebruik geen andere knoppen.");if(oefenen==null)accuMelding()}
+const accuMelding=()=>{if(stand.accu)setTimeout(()=>meld("Let op: je laptop draait op de accu. Sluit de lader aan.",true),3600)};
 $("oefen15").onclick=()=>middernacht(-15);
 /* Vangnet: loopt de show, maar is er om wat voor reden ook geen muziek, dan start die alsnog op de goede plek. */
 elke(1000,()=>{if(!stand.show||losseShow||!audio||bron||muziekStraks||luisterStart!=null||meting)return;const t=lopend();if(t!=null&&t>.5&&t<audio.duration-1)startGeluid(Date.now()/1000+.08,t+.08)});
@@ -5881,7 +5896,7 @@ function volgendeGewone(){if(AR.sprong!=null)return AR.sprong;const v=volgendeVa
 async function openStil(n){const a=await vraag("open",{naam:n});stopGeluid();showOud=[];showVerder=[];S.b=uitStappen(a.stappen);gekozen=new Set;streep=0;S.naam=D.shows.includes(n)?n:null;S.muziek=a.muziek;$("songtekst").value=a.muziek?.tekst||"";bewerk=null;naWijziging();await haalMuziek();bewaar(false);if(tab=="show")$("zoompas").click()}
 async function startAvond(){if(AR.loopt)return;if(!AV.lijst.length){meld("Zet eerst shows in de lijst.",true);return}if(S.b.length&&S.vuil&&!confirm("Je laatste wijzigingen zijn nog niet opgeslagen. Toch een andere show openen?"))return;
   if(klaarVoor()>1&&!confirm("Je show staat klaar en stopt dan. Toch doorgaan?"))return;await haalInfo();stopGeluid();stopLive();stand.show=null;maakCtx();let seg=0;AV.lijst.forEach((r,i)=>{if(r.vast&&vastBeginT(r)<avNu()-2)seg=i+1});if(seg>=AV.lijst.length)seg=0;
-  const vanaf=AR.pauze!=null&&AR.pauze>=seg?AR.pauze:seg;AR={loopt:true,seg,volg:vanaf,fase:"tussen",sinds:0,nu:null,sprong:null};await naarTussen(true);avTik()}
+  const vanaf=AR.pauze!=null&&AR.pauze>=seg?AR.pauze:seg;AR={loopt:true,seg,volg:vanaf,fase:"tussen",sinds:0,nu:null,sprong:null};await naarTussen(true);accuMelding();avTik()}
 async function naarTussen(direct){AR.fase="tussen";AR.nu=null;AR.sinds=direct?avNu()-AV.tussen:avNu();AR.gestart=avNu();houAR();await vraag("tussen",{berichten:AV.berichten});tekenAvond()}
 function pauzeer(t){if(!AR.loopt)return;AR={loopt:false,pauze:AR.fase=="show"?AR.nu:AR.volg};houAR();tekenAvond();if(t)meld(t)}
 async function stopAvond(){pauzeer();stopGeluid();await vraag("uit")}
