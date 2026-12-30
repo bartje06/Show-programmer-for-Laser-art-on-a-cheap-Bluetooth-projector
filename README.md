@@ -38,7 +38,7 @@ It runs on your own computer and talks straight to the laser over Bluetooth. No 
 Drag, cut, copy, stretch and recolor blocks on a timeline. Zoom in on the waveform and snap to the beat.
 
 ### 🎵 Use your own music
-Add several songs, up to 60 minutes in total. Tempo and song sections are detected for you.
+Add several songs, up to 60 minutes in total. Tempo and song sections are detected for you. Every song is its own strip on the timeline: drag it, overlap it with another song, trim it, set its volume and pull the handles for a fade in, fade out or crossfade.
 
 ### 🎤 Make karaoke
 Load an `.lrc`, `.srt` or `.vtt` file next to your song, or tap along to set the timing yourself.
