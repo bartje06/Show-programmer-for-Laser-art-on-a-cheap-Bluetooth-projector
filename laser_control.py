@@ -2896,6 +2896,10 @@ class Control:
             self.phone.guests_open = bool(data["open"])
         if data.get("nieuw"):
             self.phone.key, self.phone.guest_key = secrets.token_urlsafe(12), secrets.token_urlsafe(6)
+        if data.get("firewall") in ("toestaan", "weghalen"):
+            change_firewall(data["firewall"] == "weghalen")
+        elif data.get("aan") and firewall_open() is False:
+            change_firewall()                    # voor het starten, dan komt Windows niet nog een keer met een eigen vraag
         if "aan" in data:
             self.phone.start() if data["aan"] else self.phone.stop()
         elif data:
@@ -3023,7 +3027,7 @@ class Control:
                           "ooit": self.laser.ever},
                 "formaat": self.laser.size, "loopt": self.laser.in_show, "show": self.running, "nu": time.time(),
                 "bpm": self.beat["bpm"], "signaal": self.laser.signal(), "muziek": self.laser.musical, "sluit": self.closing is not None,
-                "bouw": BUILD, "tussen": self.laser.filling, "telefoon": self.phone.server is not None,
+                "bouw": BUILD, "tussen": self.laser.filling, "telefoon": self.phone.server is not None, "bezoek": self.phone.visited,
                 "berichten": self.messages[-60:]}
 
     # afsluiten
@@ -3288,6 +3292,57 @@ def lan_addresses():
     return sorted(private, key=lambda a: (not a.startswith("192.168."), not a.startswith("10."), private.index(a)))
 
 
+FIREWALL_RULE = "Laser Control telefoon"
+
+
+def firewall_open():
+    """Laat Windows telefoons door naar onze poort? None als dit geen Windows is of als het niet te zien is."""
+    if sys.platform != "win32":
+        return None
+    try:
+        return subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", f"name={FIREWALL_RULE}"], capture_output=True,
+                              timeout=10, creationflags=0x08000000).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def firewall_script(remove=False):
+    """PowerShell voor de firewall: alleen onze poort, en alleen voor apparaten op het eigen netwerk.
+
+    Een oude blokkade van Python (na Annuleren in de melding van Windows) gaat voor op toestemming en moet dus weg.
+    """
+    old = f"Remove-NetFirewallRule -DisplayName '{FIREWALL_RULE}' -ErrorAction SilentlyContinue"
+    if remove:
+        return old
+    folder = Path(getattr(sys, "_base_executable", None) or sys.executable).parent
+    programs = {str(p) for base in (folder, Path(sys.executable).parent) for p in (base / "python.exe", base / "pythonw.exe")}
+    names = ",".join("'" + p.replace("'", "''") + "'" for p in sorted(programs))
+    return (f"foreach ($p in @({names})) {{ Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | "
+            "Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule }; "
+            f"{old}; New-NetFirewallRule -DisplayName '{FIREWALL_RULE}' -Direction Inbound -Action Allow -Protocol TCP "
+            f"-LocalPort {PHONE_PORT} -RemoteAddress LocalSubnet -Profile Any")
+
+
+def change_firewall(remove=False):
+    """Vraagt via het Ja/Nee-venster van Windows om toestemming. Geeft terug of het gelukt is."""
+    if sys.platform != "win32":
+        return False
+    arguments = f'-NoProfile -WindowStyle Hidden -Command "{firewall_script(remove)}"'
+    shell = ctypes.WinDLL("shell32")
+    shell.ShellExecuteW.restype = ctypes.c_void_p
+    if (shell.ShellExecuteW(None, "runas", "powershell.exe", arguments, None, 0) or 0) <= 32:
+        write_log("-- firewall: geen toestemming gegeven")
+        return False
+    until = time.monotonic() + 30
+    while time.monotonic() < until:
+        if firewall_open() is (not remove):
+            write_log("-- firewall: " + ("regel verwijderd" if remove else "telefoons op het eigen netwerk toegestaan"))
+            return True
+        time.sleep(0.7)
+    write_log("-- firewall: aanpassen is niet gelukt")
+    return False
+
+
 class Phone:
     """Een tweede, kleine server voor telefoons in huis. Staat alleen aan als je dat zelf wilt."""
 
@@ -3300,6 +3355,7 @@ class Phone:
         self.address = saved.get("adres")
         self.wanted = bool(saved.get("aan"))
         self.seen = 0
+        self.visited = False           # is er al eens een telefoon binnengekomen?
 
     def save(self):
         write_json(PHONE_FILE, {"sleutel": self.key, "gasten": self.guest_key, "open": self.guests_open,
@@ -3327,10 +3383,10 @@ class Phone:
         addresses = lan_addresses()
         address = self.address if self.address in addresses else (addresses or [None])[0]
         if self.server is None or address is None:
-            return {"aan": self.server is not None, "adressen": addresses}
+            return {"aan": self.server is not None, "adressen": addresses, "firewall": firewall_open()}
         host, guest = (f"http://{address}:{PHONE_PORT}/{kind}/{key}" for kind, key in (("b", self.key), ("g", self.guest_key)))
         return {"aan": True, "adressen": addresses, "adres": address, "beheer": host, "gast": guest, "qr": qr_code(host),
-                "gastqr": qr_code(guest), "open": self.guests_open}
+                "gastqr": qr_code(guest), "open": self.guests_open, "firewall": firewall_open()}
 
 
 def make_phone_handler(phone):
@@ -3363,6 +3419,8 @@ def make_phone_handler(phone):
 
         def do_GET(self):
             kind, rest = self.route()
+            if kind and self.client_address[0] != self.connection.getsockname()[0]:
+                phone.visited = True           # van een ander apparaat, dus de firewall staat open
             language = "nl" if read_json(LANGUAGE_FILE, {}).get("taal") == "nl" else "en"
             if kind and rest == "":
                 page = PHONE_PAGE if kind == "b" else GUEST_PAGE
@@ -3937,7 +3995,7 @@ Gelukkig nieuwjaar</textarea>
 <section id="avond"><div class="rij"><button class="hoofd" id="avstart" style="font-size:17px;padding:12px 24px">Start de avond</button><button id="avvolgende" disabled>Volgende</button><b id="avnu" style="font-size:18px"></b><span class="uitleg" id="avstraks"></span></div>
 <div class="lm"><div class="zij"><div class="kaart"><div class="rij" style="margin-bottom:10px"><h2 style="margin:0">Afspeellijst</h2><span class="vul"></span><select id="avkies" aria-label="Show toevoegen"></select></div><div id="avlijst"></div><p class="uitleg" id="avplan" style="white-space:pre-line;margin-top:12px;color:var(--tekst)"></p></div>
 <div class="kaart"><div class="rij"><label for="avtussen">Figuren tussen de shows</label><input type="number" id="avtussen" min="5" max="600" style="width:80px"><label>sec.</label><label class="vink"><input type="checkbox" id="avherhaal"> Herhalen</label><label class="vink"><input type="checkbox" id="avberichten"> Berichten tonen tussen de shows</label></div><p class="uitleg" style="margin-top:10px">De lijst speelt van boven naar beneden. Een show met een vaste tijd begint precies dan: wat erboven staat vult de tijd ervoor en stopt op tijd. Wat eronder staat komt erna. Laser uit of een andere knop zet de avond op pauze.</p></div><div class="kaart"><h2>Berichten</h2><div id="berichten"></div></div></div>
-<div class="zij"><div class="kaart"><h2>Bedienen met je telefoon</h2><label class="vink"><input type="checkbox" id="telaan"> Telefoonkoppeling aan</label><div id="telvak" hidden><p class="uitleg" style="margin:10px 0">Scan met de camera van je telefoon. Je telefoon moet op dezelfde wifi zitten als deze computer. Vraagt Windows om toestemming, kies dan Toestaan.</p><canvas id="telqr" class="qr"></canvas><p class="uitleg" id="teladres" style="overflow-wrap:anywhere;font-size:12px"></p><select id="telkeus" aria-label="Netwerk" style="width:100%;margin:6px 0"></select>
+<div class="zij"><div class="kaart"><h2>Bedienen met je telefoon</h2><label class="vink"><input type="checkbox" id="telaan"> Telefoonkoppeling aan</label><p class="uitleg" id="telwacht" style="margin-top:8px">Windows vraagt een keer om toestemming. Kies dan Ja. Alleen apparaten op je eigen netwerk kunnen erbij.</p><div id="telstatus" style="margin-top:10px" hidden><b id="telstatust"></b><p class="uitleg" id="telstatusu" style="margin:4px 0 8px"></p><button id="telfix">Toegang instellen...</button></div><button id="telregel" style="margin-top:8px" hidden>Toegang weer weghalen...</button><div id="telvak" hidden><p class="uitleg" style="margin:10px 0">Scan met de camera van je telefoon. Je telefoon moet op dezelfde wifi zitten als deze computer.</p><canvas id="telqr" class="qr"></canvas><p class="uitleg" id="teladres" style="overflow-wrap:anywhere;font-size:12px"></p><select id="telkeus" aria-label="Netwerk" style="width:100%;margin:6px 0"></select>
 <h2 style="margin-top:18px">Code voor je gasten</h2><label class="vink"><input type="checkbox" id="gastopen"> Gasten mogen berichten sturen</label><canvas id="gastqr" class="qr" style="margin-top:10px"></canvas><p class="uitleg" id="gastadres" style="overflow-wrap:anywhere;font-size:12px"></p><div class="rij"><button id="gastgroot">Groot tonen...</button><button id="telnieuw">Nieuwe codes</button></div></div><p class="uitleg" id="telgeen" hidden>Geen netwerk gevonden. Verbind deze computer met je wifi.</p></div></div></div></section>
 
 <section id="livemuziek"><div class="rij"><button class="hoofd" id="lmstart" style="font-size:17px;padding:12px 24px">Start Live Mode</button><label for="lmbron">Geluid van</label><select id="lmbron"><option value="computer">Deze computer</option><option value="microfoon">Microfoon</option></select><label class="vink"><input type="checkbox" id="lmlaser" checked> Naar de laser</label><span class="uitleg" id="lmstatus">Uit</span><span class="vul"></span><i id="lmtel"></i><b id="lmbpm" style="min-width:110px"></b></div>
@@ -3951,7 +4009,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
 <p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 41 (30 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 42 (31 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label><button id="speakermeet">Meten...</button></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -5084,7 +5142,6 @@ Berichten tonen tussen de shows|Show messages between shows
 De lijst speelt van boven naar beneden. Een show met een vaste tijd begint precies dan: wat erboven staat vult de tijd ervoor en stopt op tijd. Wat eronder staat komt erna. Laser uit of een andere knop zet de avond op pauze.|The list plays from top to bottom. A show with a fixed time starts exactly then: everything above it fills the time before and stops in time. Everything below comes after. Laser off or any other button pauses the evening.
 Bedienen met je telefoon|Control with your phone
 Telefoonkoppeling aan|Phone link on
-Scan met de camera van je telefoon. Je telefoon moet op dezelfde wifi zitten als deze computer. Vraagt Windows om toestemming, kies dan Toestaan.|Scan with your phone's camera. Your phone must be on the same wifi as this computer. If Windows asks for permission, choose Allow.
 Code voor je gasten|Code for your guests
 Gasten mogen berichten sturen|Guests may send messages
 Groot tonen...|Show large...
@@ -5128,6 +5185,16 @@ Zet jouw tekst op de laser!|Put your text on the laser!
 Scan de code met je camera.|Scan the code with your camera.
 Je moet wel op de wifi zitten.|You need to be on the wifi.
 Pauze|Pause
+Scan met de camera van je telefoon. Je telefoon moet op dezelfde wifi zitten als deze computer.|Scan with your phone's camera. Your phone must be on the same wifi as this computer.
+Windows vraagt een keer om toestemming. Kies dan Ja. Alleen apparaten op je eigen netwerk kunnen erbij.|Windows asks for permission once. Choose Yes. Only devices on your own network can connect.
+Toegang instellen...|Set up access...
+Toegang weer weghalen...|Remove access again...
+Je telefoon is verbonden|Your phone is connected
+Windows houdt telefoons tegen|Windows is blocking phones
+Klaar om te scannen|Ready to scan
+De firewall staat dicht. Klik op Toegang instellen en kies Ja.|The firewall is closed. Click Set up access and choose Yes.
+Opent de pagina niet? Kijk of je telefoon op dezelfde wifi zit en niet op 4G of 5G, en niet op een gastnetwerk. Een andere virusscanner of een laptop van je werk kan het ook tegenhouden.|Does the page not open? Check that your phone is on the same wifi, not on 4G or 5G, and not on a guest network. Another virus scanner or a work laptop can also block it.
+Even wachten. Vraagt Windows om toestemming, kies dan Ja.|One moment. If Windows asks for permission, choose Yes.
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -5852,8 +5919,12 @@ $("avtussen").onchange=e=>{AV.tussen=klem(+e.target.value||0,5,600);e.target.val
 async function telefoonDoet(o){const f={start:startAvond,pauze:stopAvond,volgende:avVolgende,speel:()=>avSpeel(o.i),donker:async()=>{pauzeer();stopGeluid();await vraag("donker")},figuren:async()=>{pauzeer();stopGeluid();await vraag("tussen",{berichten:true})},berichtnu:async()=>{if(!AR.loopt&&!stand.loopt)await vraag("tussen",{eenmalig:true})},volume:()=>{$("volume").value=o.v;zetVolume();tekenAvond()}}[o.wat];if(f)try{await f()}catch{}}
 /* Telefoon en gasten */
 function tekenQR(cv,l){const n=l.length+8,m=Math.max(4,Math.floor(560/n));cv.width=cv.height=n*m;const c=cv.getContext("2d");c.fillStyle="#fff";c.fillRect(0,0,cv.width,cv.height);c.fillStyle="#000";l.forEach((r,y)=>[...r].forEach((v,x)=>{if(v=="1")c.fillRect((x+4)*m,(y+4)*m,m,m)}))}
-function toonTelefoon(i){$("telaan").checked=i.aan;$("telvak").hidden=!i.beheer;$("telgeen").hidden=!i.aan||!!i.beheer;if(!i.beheer)return;tekenQR($("telqr"),i.qr);tekenQR($("gastqr"),i.gastqr);$("teladres").textContent=i.beheer;$("gastadres").textContent=i.gast;$("gastopen").checked=i.open;$("telkeus").hidden=i.adressen.length<2;$("telkeus").replaceChildren(...i.adressen.map(a=>{const o=document.createElement("option");o.value=o.textContent=a;o.selected=a==i.adres;return o}))}
-const telefoon=async d=>{try{toonTelefoon(await vraag("telefoon",d))}catch{$("telaan").checked=false}};$("telaan").onchange=e=>telefoon({aan:e.target.checked});$("gastopen").onchange=e=>telefoon({open:e.target.checked});$("telkeus").onchange=e=>telefoon({adres:e.target.value});$("telnieuw").onclick=()=>{if(confirm("Oude QR-codes werken dan niet meer. Doorgaan?"))telefoon({nieuw:true})};
+let telInfo={},oudBezoek=false;function toonTelefoon(i){telInfo=i;$("telaan").checked=i.aan;$("telaan").disabled=false;telStatus();$("telvak").hidden=!i.beheer;$("telgeen").hidden=!i.aan||!!i.beheer;if(!i.beheer)return;tekenQR($("telqr"),i.qr);tekenQR($("gastqr"),i.gastqr);$("teladres").textContent=i.beheer;$("gastadres").textContent=i.gast;$("gastopen").checked=i.open;$("telkeus").hidden=i.adressen.length<2;$("telkeus").replaceChildren(...i.adressen.map(a=>{const o=document.createElement("option");o.value=o.textContent=a;o.selected=a==i.adres;return o}))}
+/* Komt een telefoon er wel door? */
+function telStatus(){const i=telInfo,dicht=i.firewall===false,ok=stand.bezoek;$("telwacht").hidden=i.aan||i.firewall!==false;$("telregel").hidden=i.aan||!i.firewall;$("telstatus").hidden=!i.aan;$("telfix").hidden=ok||!dicht;$("telstatust").textContent=ok?"Je telefoon is verbonden":dicht?"Windows houdt telefoons tegen":"Klaar om te scannen";$("telstatust").style.color=ok?"var(--groen)":dicht?"var(--rood)":"";
+  $("telstatusu").textContent=ok?"":dicht?"De firewall staat dicht. Klik op Toegang instellen en kies Ja.":"Opent de pagina niet? Kijk of je telefoon op dezelfde wifi zit en niet op 4G of 5G, en niet op een gastnetwerk. Een andere virusscanner of een laptop van je werk kan het ook tegenhouden."}
+$("telfix").onclick=()=>telefoon({firewall:"toestaan"});$("telregel").onclick=()=>telefoon({firewall:"weghalen"});
+const telefoon=async d=>{$("telaan").disabled=true;if(d.aan||d.firewall)meld("Even wachten. Vraagt Windows om toestemming, kies dan Ja.");try{toonTelefoon(await vraag("telefoon",d))}catch{$("telaan").checked=false}$("telaan").disabled=false};$("telaan").onchange=e=>telefoon({aan:e.target.checked});$("gastopen").onchange=e=>telefoon({open:e.target.checked});$("telkeus").onchange=e=>telefoon({adres:e.target.value});$("telnieuw").onclick=()=>{if(confirm("Oude QR-codes werken dan niet meer. Doorgaan?"))telefoon({nieuw:true})};
 $("gastgroot").onclick=()=>{const c=$("gastposter"),q=$("gastqr");c.width=1000;c.height=1300;const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,1000,1300);g.fillStyle="#000";g.textAlign="center";g.font="bold 64px Segoe UI";g.fillText("Zet jouw tekst op de laser!",500,120,940);g.font="36px Segoe UI";g.fillText("Scan de code met je camera.",500,185,940);g.fillText("Je moet wel op de wifi zitten.",500,235,940);g.imageSmoothingEnabled=false;g.drawImage(q,60,290,880,880);$("gastdialoog").showModal()};
 $("gastbewaar").onclick=()=>$("gastposter").toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="Laser gasten QR.png";a.click()});
 let oudeBerichten="";function toonBerichten(l){const k=JSON.stringify(l);if(k==oudeBerichten)return;oudeBerichten=k;const nieuw=l.filter(m=>m.status=="nieuw").length;$("navavond").textContent=nieuw?`Avond (${nieuw})`:"Avond";
@@ -5946,7 +6017,7 @@ addEventListener("keydown",e=>{const typt=/^(INPUT|TEXTAREA|SELECT)$/.test(e.tar
   if(tab=="show"){if(e.key==" "){lopend()!=null?$("stop").click():speel();e.preventDefault()}if((e.key=="Delete"||e.key=="Backspace")&&gekozen.size){wisBlokken();e.preventDefault()}else if((e.key=="Delete"||e.key=="Backspace")&&strook){strookWeg(strook);e.preventDefault()}if(e.key=="ArrowLeft"||e.key=="ArrowRight"){zetStreep(streep+(e.key=="ArrowLeft"?-1:1)*(e.shiftKey?5:1));zorgZichtbaar(streep);e.preventDefault()}}});
 
 /* ---- stand volgen ---- */
-let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const bij=startNr,r=await fetch("/stand?v=@@VENSTER@@",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;if(bij!=startNr){straks(50,volg);return} /* dit antwoord is van voor de start */const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);toonBerichten(n.berichten||[]);(n.opdrachten||[]).forEach(telefoonDoet);avTik();$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
+let weg=0;$("via").onchange=e=>vraag("via_computer",{aan:e.target.checked}).then(()=>actief>=0&&vuur(actief));async function volg(){try{const bij=startNr,r=await fetch("/stand?v=@@VENSTER@@",{headers:{"X-Sleutel":sleutel}});const n=await r.json();weg=0;if(bij!=startNr){straks(50,volg);return} /* dit antwoord is van voor de start */const liep=stand.show;if(liep&&!n.show&&!losseShow){stopGeluid();streep=0}if(!n.show)losseShow=false;if(n.show&&liep?.klaar&&liep.nul==n.show.nul)n.show.klaar=true;stand=n;toonLaser(n);if(n.bezoek!=oudBezoek){oudBezoek=n.bezoek;telStatus()}toonBerichten(n.berichten||[]);(n.opdrachten||[]).forEach(telefoonDoet);avTik();$("standtekst").textContent=n.tekst||"Klaar";$("standtekst").title=n.tekst;$("lampje").className=n.soort=="fout"?"fout":n.soort=="bezig"?"bezig":n.aan?"aan":"";
     if(n.formaat&&Date.now()>formaatVast)toonFormaat(n.formaat);
     const w=n.show&&n.show.begin-Date.now()/1000;$("klaartekst").textContent=w>10?`Begint over ${w>3600?Math.floor(w/3600)+" uur en ":""}${Math.floor(w%3600/60)} min ${Math.floor(w%60)} sec.`:""}
   catch{if(++weg==5&&!klaar){$("standtekst").textContent="Geen contact met het programma. Start het opnieuw.";$("lampje").className="fout"}}straks(300,volg)}

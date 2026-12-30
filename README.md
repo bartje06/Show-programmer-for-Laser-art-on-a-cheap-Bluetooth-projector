@@ -59,7 +59,7 @@ Press **Start Live Mode** and the laser reacts to whatever your computer plays, 
 Queue your shows with party figures in between, and give the countdown a fixed time. Everything before it stops in time.
 
 ### 📱 Use your phone
-Scan a QR code and control the evening from your phone. No app needed, only the same wifi. Guests get their own code to send short messages, which you approve first.
+Scan a QR code and control the evening from your phone. No app needed, only the same wifi. On Windows, the program offers to open the firewall for this one port, for devices on your own network only. Guests get their own code to send short messages, which you approve first.
 
 ### ✏️ Draw and write
 Type text, draw freehand, open an SVG, or search more than 2,000 icons.
