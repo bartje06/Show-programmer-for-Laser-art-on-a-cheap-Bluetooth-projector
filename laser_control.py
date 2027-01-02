@@ -55,6 +55,7 @@ OWN_SHOW = ROOT / "eigen_show.json"
 OWN_GRID = ROOT / "eigen_raster.json"
 LOG_FILE = ROOT / "eigen_log.txt"            # wat er naar de laser ging, om problemen uit te zoeken
 LASER_FILE = ROOT / "eigen_laser.json"       # het adres van de laser, na de eerste keer zoeken
+ILD_FILE = ROOT / "eigen_ild.json"           # gekozen plaatjes uit een eigen ILD-set, alleen op deze computer
 DATA_FILE = ROOT / "figures.json"            # figuren en aftelshow uit het project van amirldn, kant en klaar
 ON = power_command(True, cmd_new_type=False)
 OFF = power_command(False, cmd_new_type=False)
@@ -1343,6 +1344,14 @@ def make_pages():
             "Buiten": [effect_step("outdoor", n) for n in range(1, EFFECTS_PER_FAMILY + 1)]}
 
 
+def ild_page():
+    """Plaatjes uit de eigen ILD-set; een kapot bestand mag het starten nooit tegenhouden."""
+    try:
+        return check_steps(read_json(ILD_FILE, []))
+    except Exception:
+        return []
+
+
 def live_cue(step, live, at=0, room=5.0):
     """Een stap met de live knoppen erop: kleur, grootte, plaats en beweging."""
     if step["soort"] == "effect":
@@ -2537,6 +2546,8 @@ class Control:
         self.token, self.free_port = None, lambda: None
         self.done = threading.Event()
         self.pages = make_pages()
+        if own := ild_page():
+            self.pages["ILD-set"] = own
         self.messages, self.orders, self.evening = [], [], {}
         self.counter, self.window_seen, self.guests = 0, 0.0, {}
         self.phone = Phone(self)
@@ -4022,7 +4033,7 @@ Gelukkig nieuwjaar</textarea>
 <div class="kaart"><h2>Figuur</h2><div class="rij"><label class="vink"><input type="checkbox" id="lmwissel" checked> Wissel elke</label><select id="lmtellen"><option>8<option selected>16<option>32<option>64</select><label>tellen</label></div><div class="raster" id="lmraster" style="margin-top:10px"></div></div>
 <p class="uitleg">Shows kunnen flitsen. Waarschuw gasten met epilepsie.</p></div></div></section>
 
-<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 42 (31 december)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
+<section id="instellen"><div class="kaart" id="laserkaart"><h2>Laser</h2><div class="rij"><i id="laserlamp"></i><b id="lasernaam">Niet verbonden</b><span class="uitleg" id="laseruitleg"></span><span class="vul"></span><button class="hoofd" id="laserzoek">Zoek laser</button></div><div class="rij" id="bereikrij" style="margin-top:10px" hidden><span id="bereikgroot"></span><span id="bereiktekst"></span><span class="vul"></span><button id="bereikmeet">Bereik opnieuw meten</button></div><div id="laserlijst"></div><p class="uitleg" id="laserhulp" style="margin-top:10px">Zet de laser aan en sluit de app op je telefoon: er kan maar een apparaat tegelijk verbonden zijn. Het programma onthoudt je laser. Zonder laser kun je gewoon shows maken.</p></div><p class="uitleg">Versie 43 (2 januari)</p><div class="kaart waarschuwing"><h2>Veilig gebruiken</h2><p class="uitleg" style="color:var(--tekst)">Richt nooit op of over mensen. Lijnen en golven horen met rook minstens 3 meter boven de vloer, ook achter in de zaal. De knop Laser uit is geen noodstop: bij gevaar trek je de stekker eruit.</p></div>
 <div class="kaart"><h2>Projectieformaat</h2><p class="uitleg">Geldt voor alles en blijft bewaard in de laser.</p><div class="rij" style="margin-top:10px"><input type="range" class="formaat" min="10" max="100" style="width:320px"><b class="formaattekst"></b></div></div>
 <div class="kaart"><h2>Geluid</h2><div class="rij"><label for="vertraging">Mijn speaker loopt achter</label><input type="number" id="vertraging" min="-1" max="3" step="0.05" value="0" style="width:88px"><label>seconden (bluetooth-speaker: vaak 0,2 tot 0,5)</label><button id="speakermeet">Meten...</button></div></div>
 <div class="kaart"><h2>Show in de laser zelf</h2><p class="uitleg">Zet de figuren uit je huidige show in de laser, die ze dan zelf blijft herhalen. Maximaal 20 beelden, zonder tekst en tekeningen.</p><p><button id="inlaser">Zet in de laser...</button></p></div>
@@ -5209,6 +5220,8 @@ De firewall staat dicht. Klik op Toegang instellen en kies Ja.|The firewall is c
 Opent de pagina niet? Kijk of je telefoon op dezelfde wifi zit en niet op 4G of 5G, en niet op een gastnetwerk. Een andere virusscanner of een laptop van je werk kan het ook tegenhouden.|Does the page not open? Check that your phone is on the same wifi, not on 4G or 5G, and not on a guest network. Another virus scanner or a work laptop can also block it.
 Even wachten. Vraagt Windows om toestemming, kies dan Ja.|One moment. If Windows asks for permission, choose Yes.
 Let op: je laptop draait op de accu. Sluit de lader aan.|Note: your laptop is running on battery. Plug in the charger.
+ILD-set|ILD set
+Gekozen uit je eigen ILD-bestanden. De laser laat de meeste zelf bewegen.|Picked from your own ILD files. The laser moves most of them by itself.
 `.trim().split("\n").map(r=>r.split("|"))),G={animaties:"animations",lijnen:"lines","cirkels en spiralen":"circles and spirals","grote stippen":"big dots",stippen:"dots",kerst:"Christmas",outdoor:"outdoor"};
 const ZINNEN=[
 [/^(animaties|lijnen|cirkels en spiralen|grote stippen|stippen|kerst|outdoor)( \d+(?: \d+)?)$/,(m,a,b)=>G[a]+b],
@@ -5342,7 +5355,7 @@ $("schermvullend").onclick=()=>document.fullscreenElement?document.exitFullscree
 function kleurknoppen(el,namen,start,cb){el.replaceChildren(...namen.map(n=>{const b=document.createElement("button");b.title=n;b.setAttribute("aria-label",n);if(KLEUR[n])b.style.background=KLEUR[n];else{b.className="woord";b.textContent=n}b.dataset.k=n;b.onclick=()=>{el.waarde=n;el.toon();cb&&cb(n)};return b}));el.waarde=start;el.toon=()=>[...el.children].forEach(b=>b.classList.toggle("aan",b.dataset.k==el.waarde));el.toon()}
 
 /* ---- live ---- */
-const UITLEG={"Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Emoji":"Gezichtjes, handen, feest, eten en dieren. Rechtsklik op een emoji om hem in Mijn raster te zetten.","Regenboog":"Een boog die groeit, klopt of golft. Bij je show staat onder Extra ook een reeks waarin de kleuren er een voor een bij komen.","Extra":"Kant-en-klare reeksjes: een klik zet alle beelden achter elkaar in je show.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
+const UITLEG={"ILD-set":"Gekozen uit je eigen ILD-bestanden. De laser laat de meeste zelf bewegen.","Disco boven":"Bewegende vlakken en golven voor boven de hoofden, met rook. Richt het hele beeld omhoog: nooit op of over mensen, minstens 3 meter hoog. Draaien, kantelen en omlaag schuiven staan hier uit.","Laseranimaties":"De standaardset van je laser. Zie je een nummer zonder naam? Klik het aan, kijk op de muur en geef het met een rechtsklik een naam en plaatje.","Mijn raster":"Je eigen verzameling. Rechtsklik op een vakje om het te hernoemen of weg te halen.","Feest":"Allemaal in de stijl van dust devil: de laser laat ze zelf bewegen.","Emoji":"Gezichtjes, handen, feest, eten en dieren. Rechtsklik op een emoji om hem in Mijn raster te zetten.","Regenboog":"Een boog die groeit, klopt of golft. Bij je show staat onder Extra ook een reeks waarin de kleuren er een voor een bij komen.","Extra":"Kant-en-klare reeksjes: een klik zet alle beelden achter elkaar in je show.","Patronen":"Geometrische patronen. Met Beweging en Kleur maak je er steeds iets anders van.","Aftelshow Engels":"Alle beelden uit de lange Engelse aftelshow, los te gebruiken.","Snelle reeksen":"Deze wisselen tot tien keer per seconde. Doet een reeks niets op je laser, zet dan het vinkje aan."};
 window.paginaNu=()=>pagina;const paginas=()=>[...Object.keys(D.paginas),"Mijn raster"], inhoud=n=>n=="Mijn raster"?D.raster:D.paginas[n];
 function vulLive(){$("paginas").replaceChildren(...paginas().map(n=>{const b=document.createElement("button");b.textContent=n;b.classList.toggle("aan",n==pagina);b.onclick=()=>{pagina=n;actief=-1;vulLive();b.blur()};return b}));
   $("paginauitleg").textContent=UITLEG[pagina]||"Klik een beeld aan, druk op de toets in het vakje of loop erdoor met de pijltjes.";$("viavak").hidden=pagina!="Snelle reeksen";
